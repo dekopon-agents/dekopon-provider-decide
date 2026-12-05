@@ -195,10 +195,14 @@ fn built_free_text_url_and_object_evidence_refuse_before_http()
     for payload in [note, tool, object] {
         let output = Harness::<Decide>::get(component()).call("decide.choose", payload)?;
         assert_eq!(output.status, 2, "{}", output.stderr);
-        assert_eq!(
-            output.stderr.trim(),
-            "the input does not match the capability's input schema"
+        let diagnostic = output.stderr.trim();
+        assert!(
+            diagnostic.starts_with("invalid input: ")
+                || diagnostic == "the input does not match the capability's input schema",
+            "{diagnostic}"
         );
+        assert!(!diagnostic.contains("https://"));
+        assert!(!diagnostic.contains("sk-synthetic"));
         assert!(output.stdout.is_empty());
         assert!(output.http_calls.is_empty());
         assert!(output.http_request.is_none());
