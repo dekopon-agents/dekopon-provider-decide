@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-06
+
+### Changed
+
+- Update the SDK and test harness to Dekopon 0.106.0 and patched Wasmtime.
+- Build releases with wasm-tools 1.264.0.
+
 ## [0.1.2] - 2026-11-23
 
 ### Changed
