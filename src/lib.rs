@@ -1,4 +1,4 @@
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
 use dekopon_provider_sdk::provider::endpoint::Base;
 use dekopon_provider_sdk::provider::{
     Capability, Code, Failure, Http, Proposal, Provider, Settings, Stdout, Usage,
@@ -18,10 +18,18 @@ const JEV: &str = "typesafe/jev-1.13";
 const MAX_RECORDS: usize = 256;
 const MAX_LABELS: usize = 32;
 const MAX_LABEL_BYTES: usize = 128;
+const MAX_TEXT_BYTES: usize = 16 * 1024;
 const TOLERANCE: f64 = 0.01;
+const EXAMPLE: &str = r#"Example:
+  decide ask --question "What does this message need?" \
+    --answer reply --answer escalate --answer ignore --text "$message"
+
+It prints one JSON line; branch on its "choice":
+  {"choice":"reply","backend":"openrouter-jev","model":"typesafe/jev-1.13-20260917"}
+"probabilities" appears when the model returns them. The choice is advice, never a permission."#;
 
 #[derive(Parser)]
-#[command(name = "decide", version, subcommand_required = true)]
+#[command(name = "decide", version, subcommand_required = true, after_help = EXAMPLE)]
 pub struct Args {
     #[command(subcommand)]
     action: Action,
@@ -29,7 +37,42 @@ pub struct Args {
 
 #[derive(Subcommand)]
 enum Action {
+    /// Choose a label for recorded tool facts, from one JSON request
     Choose { request: String },
+    /// Answer your own multiple-choice question about a short text
+    #[command(after_help = EXAMPLE)]
+    Ask(AskArgs),
+}
+
+#[derive(clap::Args)]
+struct AskArgs {
+    /// The question to answer, up to 16 KiB
+    #[arg(long, allow_hyphen_values = true)]
+    question: String,
+    /// A possible answer; give 2 to 32, each up to 128 letters, digits, '-', '_' or '.'
+    #[arg(long = "answer", required = true, allow_hyphen_values = true)]
+    answers: Vec<String>,
+    /// The text to judge, up to 16 KiB; OpenRouter receives it
+    #[arg(long, allow_hyphen_values = true)]
+    text: String,
+    /// The decision model to ask
+    #[arg(long, value_enum, default_value_t = Model::Jev)]
+    model: Model,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum Model {
+    Jev,
+    Luna,
+}
+
+impl Model {
+    fn profile(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Jev => ("openrouter-jev", JEV),
+            Self::Luna => ("openrouter-luna", LUNA),
+        }
+    }
 }
 
 pub struct Decide;
@@ -39,13 +82,31 @@ impl Provider for Decide {
     const COMMAND_WORDS: &'static [&'static str] = &["decide"];
     const DESCRIPTION: &'static str = "Choose an advisory label via native OpenRouter Decisions";
     type Args = Args;
-    type Capabilities = (Choose,);
+    type Capabilities = (Choose, Ask);
 
     fn propose(args: Args, _stdin_piped: bool) -> Result<Proposal<Self>, Usage> {
-        let Action::Choose { request } = args.action;
-        let input = serde_json::from_str(&request)
-            .map_err(|_| Usage::new("decide choose: expected a JSON request"))?;
-        Ok(Proposal::to::<Choose>(input))
+        match args.action {
+            Action::Choose { request } => {
+                let input = serde_json::from_str(&request)
+                    .map_err(|_| Usage::new("decide choose: expected a JSON request"))?;
+                Ok(Proposal::to::<Choose>(input))
+            }
+            Action::Ask(AskArgs {
+                question,
+                answers,
+                text,
+                model,
+            }) => {
+                let (backend, model) = model.profile();
+                Ok(Proposal::to::<Ask>(AskInput {
+                    backend: backend.to_owned(),
+                    model: model.to_owned(),
+                    question,
+                    answers,
+                    text,
+                }))
+            }
+        }
     }
 }
 
@@ -73,6 +134,16 @@ pub struct ChooseInput {
     evidence: Vec<Record>,
     labels: Vec<String>,
     require_probabilities: bool,
+}
+
+#[derive(Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AskInput {
+    backend: String,
+    model: String,
+    question: String,
+    answers: Vec<String>,
+    text: String,
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]
@@ -169,10 +240,47 @@ impl Capability for Choose {
         let result = choose(input, settings.into_inner().base_url, &mut |request| {
             http.send(request)
         })?;
-        serde_json::to_writer(&mut *out, &result).map_err(|_| DecideError::InvalidResponse)?;
-        out.write_all(b"\n")
-            .map_err(|_| DecideError::InvalidResponse)
+        print(&result, out)
     }
+}
+
+pub struct Ask;
+
+impl Capability for Ask {
+    type Provider = Decide;
+    const NAME: &'static str = "ask";
+    const DESCRIPTION: &'static str = "Send a question and a short text to OpenRouter and choose one offered answer; advisory only";
+    const EFFECT: EffectKind = EffectKind::ReadOnly;
+    const RISK: RiskLevel = RiskLevel::Low;
+    type Input = AskInput;
+    type Needs = (Settings<DecideSettings>, Http);
+    type Error = DecideError;
+
+    fn run(
+        input: Self::Input,
+        (settings, http): Self::Needs,
+        out: &mut Stdout,
+    ) -> Result<(), Self::Error> {
+        let result = ask(input, settings.into_inner().base_url, &mut |request| {
+            http.send(request)
+        })?;
+        print(&result, out)
+    }
+}
+
+fn print(decision: &Decision, out: &mut Stdout) -> Result<(), DecideError> {
+    serde_json::to_writer(&mut *out, decision).map_err(|_| DecideError::InvalidResponse)?;
+    out.write_all(b"\n")
+        .map_err(|_| DecideError::InvalidResponse)
+}
+
+struct Question {
+    backend: String,
+    model: String,
+    instructions: String,
+    labels: Vec<String>,
+    state: Value,
+    require_probabilities: bool,
 }
 
 #[derive(Serialize)]
@@ -192,7 +300,7 @@ enum Decision {
     },
 }
 
-fn refusal(input: &ChooseInput) -> Decision {
+fn refusal(input: &Question) -> Decision {
     Decision::Refusal {
         refused: true,
         backend: input.backend.clone(),
@@ -205,10 +313,55 @@ fn choose(
     base: Base,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
 ) -> Result<Decision, DecideError> {
+    if input.evidence.is_empty() || input.evidence.len() > MAX_RECORDS {
+        return Err(DecideError::InvalidInput);
+    }
+    decide(
+        Question {
+            backend: input.backend,
+            model: input.model,
+            instructions: "Choose the best matching label for the supplied evidence.".to_owned(),
+            labels: input.labels,
+            state: json!({"records": input.evidence}),
+            require_probabilities: input.require_probabilities,
+        },
+        base,
+        send,
+    )
+}
+
+fn ask(
+    input: AskInput,
+    base: Base,
+    send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
+) -> Result<Decision, DecideError> {
+    if [&input.question, &input.text]
+        .iter()
+        .any(|words| words.trim().is_empty() || words.len() > MAX_TEXT_BYTES)
+    {
+        return Err(DecideError::InvalidInput);
+    }
+    decide(
+        Question {
+            backend: input.backend,
+            model: input.model,
+            instructions: input.question,
+            labels: input.answers,
+            state: Value::String(input.text),
+            require_probabilities: false,
+        },
+        base,
+        send,
+    )
+}
+
+fn decide(
+    input: Question,
+    base: Base,
+    send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
+) -> Result<Decision, DecideError> {
     if input.labels.len() < 2
         || input.labels.len() > MAX_LABELS
-        || input.evidence.is_empty()
-        || input.evidence.len() > MAX_RECORDS
         || input.labels.iter().any(|label| {
             label.is_empty()
                 || label.len() > MAX_LABEL_BYTES
@@ -235,8 +388,8 @@ fn choose(
         .collect();
     let body = serde_json::to_vec(&json!({
         "model": input.model,
-        "questions": {"decision": {"type": "choice", "instructions": "Choose the best matching label for the supplied evidence.", "criteria": criteria}},
-        "state": {"records": input.evidence},
+        "questions": {"decision": {"type": "choice", "instructions": input.instructions, "criteria": criteria}},
+        "state": input.state,
     })).map_err(|_| DecideError::InvalidInput)?;
     let uri = base
         .join("/api/alpha/decisions")
