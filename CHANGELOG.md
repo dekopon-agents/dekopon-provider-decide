@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-15
+
+### Added
+
+- `decide ask` answers a script's own multiple-choice question about a short text, under the new `decide.ask` permission.
+
+### Changed
+
+- Release builds are size-optimized: the component is about a third smaller, with no behavior change.
+
 ## [0.1.3] - 2026-12-06
 
 ### Changed
