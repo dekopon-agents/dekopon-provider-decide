@@ -52,10 +52,12 @@ struct AskArgs {
     /// A possible answer; give 2 to 32, each up to 128 letters, digits, '-', '_' or '.'
     #[arg(long = "answer", required = true, allow_hyphen_values = true)]
     answers: Vec<String>,
-    /// The text to judge, up to 16 KiB; OpenRouter receives it
+    /// The text to judge, up to 16 KiB. It goes to OpenRouter with the question, and OpenRouter is
+    /// asked to use only a vendor that promises not to keep them
     #[arg(long, allow_hyphen_values = true)]
     text: String,
-    /// The decision model to ask
+    /// The decision model to ask. Use jev for private text: luna's vendor may keep any text, flagged
+    /// or not, to look for abuse
     #[arg(long, value_enum, default_value_t = Model::Jev)]
     model: Model,
 }
@@ -184,6 +186,7 @@ pub enum DecideError {
     Timeout,
     Throttled,
     Budget,
+    NoZeroRetentionVendor,
     Unavailable,
 }
 
@@ -198,6 +201,9 @@ impl fmt::Display for DecideError {
             Self::Timeout => "decision request timed out",
             Self::Throttled => "decision request throttled",
             Self::Budget => "decision invocation budget exhausted",
+            Self::NoZeroRetentionVendor => {
+                "OpenRouter answered 404: it offered no vendor that promises not to keep the text; if this repeats, ask the operator to check the model and baseUrl"
+            }
             Self::Unavailable => "decision endpoint returned an error status",
         })
     }
@@ -214,6 +220,7 @@ impl Failure for DecideError {
             Self::Timeout => Code::new("timeout"),
             Self::Throttled => Code::new("throttled"),
             Self::Budget => Code::new("budget-exhausted"),
+            Self::NoZeroRetentionVendor => Code::new("no-zero-retention-vendor"),
             Self::Unavailable => Code::new("unavailable"),
         }
     }
@@ -388,11 +395,12 @@ fn decide(
         .collect();
     let body = serde_json::to_vec(&json!({
         "model": input.model,
+        "provider": {"zdr": true, "data_collection": "deny"},
         "questions": {"decision": {"type": "choice", "instructions": input.instructions, "criteria": criteria}},
         "state": input.state,
     })).map_err(|_| DecideError::InvalidInput)?;
     let uri = base
-        .join("/api/alpha/decisions")
+        .join("/api/v1/decisions")
         .map_err(|_| DecideError::InvalidInput)?;
     let request = Request::new("POST", uri)
         .map_err(|_| DecideError::InvalidInput)?
@@ -405,6 +413,7 @@ fn decide(
     match response.status {
         200..=299 => (),
         401 | 403 => return Err(DecideError::Denied),
+        404 => return Err(DecideError::NoZeroRetentionVendor),
         429 => return Err(DecideError::Throttled),
         _ => return Err(DecideError::Unavailable),
     }
