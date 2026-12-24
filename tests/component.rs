@@ -51,6 +51,7 @@ fn assert_one_request(request: &dekopon_provider_sdk::provider::Request, uri: &s
     );
     let expected = concat!(
         "{\"model\":\"MODEL\",",
+        "\"provider\":{\"data_collection\":\"deny\",\"zdr\":true},",
         "\"questions\":{\"decision\":{\"criteria\":{\"original\":\"original\",\"summary\":\"summary\"},",
         "\"instructions\":\"Choose the best matching label for the supplied evidence.\",\"type\":\"choice\"}},",
         "\"state\":{\"records\":[{\"ageMs\":17,\"bytes\":512,\"exitStatus\":1,\"outcome\":\"failure\",\"pinned\":false,\"tool\":\"bash\"}]}}"
@@ -69,7 +70,7 @@ fn built_luna_posts_one_complete_request_and_returns_resolved_model()
     assert_eq!(output.status, 0, "{}", output.stderr);
     let sent = output.http_request.as_ref().expect("one request");
     assert_eq!(output.http_calls.len(), 1);
-    assert_one_request(sent, &format!("{origin}/api/alpha/decisions"), model);
+    assert_one_request(sent, &format!("{origin}/api/v1/decisions"), model);
     assert_eq!(
         serde_json::from_slice::<Value>(&output.stdout)?,
         json!({"choice":"summary","probabilities":{"original":0.2,"summary":0.8},"backend":"openrouter-luna","model":model})
@@ -89,7 +90,7 @@ fn built_jev_posts_one_complete_request_without_guest_credentials()
     assert_eq!(output.http_calls.len(), 1);
     assert_one_request(
         output.http_request.as_ref().expect("one request"),
-        &format!("{origin}/api/alpha/decisions"),
+        &format!("{origin}/api/v1/decisions"),
         model,
     );
     assert_eq!(
@@ -254,7 +255,7 @@ fn built_denied_egress_and_throttle_fail_without_a_choice() -> Result<(), Box<dy
 fn built_endpoint_error_statuses_have_a_generic_diagnostic()
 -> Result<(), Box<dyn std::error::Error>> {
     let model = "typesafe/jev-1.13";
-    for status in [400, 404, 422] {
+    for status in [400, 422, 503] {
         let run = Harness::<Decide>::get(component()).http(HttpScript::new(
             "localhost",
             "POST",
@@ -268,6 +269,36 @@ fn built_endpoint_error_statuses_have_a_generic_diagnostic()
         assert_eq!(
             output.stderr,
             "decision endpoint returned an error status\n"
+        );
+        assert!(output.stdout.is_empty());
+        assert_eq!(output.http_calls.len(), 1);
+    }
+    Ok(())
+}
+
+#[test]
+fn built_404_says_no_vendor_promised_not_to_keep_the_text() -> Result<(), Box<dyn std::error::Error>>
+{
+    for (capability, input) in [
+        ("decide.ask", ask_input()),
+        (
+            "decide.choose",
+            input("openrouter-luna", "openai/gpt-6-luna-decisions", false),
+        ),
+    ] {
+        let run = Harness::<Decide>::get(component()).http(HttpScript::new(
+            "localhost",
+            "POST",
+            response(404, json!({"error":"sk-synthetic vendor body"})),
+        ));
+        let origin = run.origin().expect("scripted origin").to_owned();
+        let output = run
+            .settings(json!({"baseUrl":origin}))
+            .call(capability, input)?;
+        assert_ne!(output.status, 0);
+        assert_eq!(
+            output.stderr,
+            "OpenRouter answered 404: it offered no vendor that promises not to keep the text; if this repeats, ask the operator to check the model and baseUrl\n"
         );
         assert!(output.stdout.is_empty());
         assert_eq!(output.http_calls.len(), 1);
@@ -294,7 +325,7 @@ fn native_base_prefix_keeps_uri_and_invocation_at_one_call() {
     assert_eq!(requests.len(), 1);
     assert_one_request(
         &requests[0],
-        "https://openrouter.ai/proxy/api/alpha/decisions",
+        "https://openrouter.ai/proxy/api/v1/decisions",
         model,
     );
 }
@@ -354,7 +385,7 @@ fn built_ask_answers_a_scripts_own_question_after_one_request()
         assert_eq!(output.http_calls.len(), 1);
         let sent = output.http_request.as_ref().expect("one request");
         assert_eq!(sent.method, "POST");
-        assert_eq!(sent.uri, format!("{origin}/api/alpha/decisions"));
+        assert_eq!(sent.uri, format!("{origin}/api/v1/decisions"));
         assert!(
             sent.headers
                 .iter()
@@ -364,6 +395,7 @@ fn built_ask_answers_a_scripts_own_question_after_one_request()
             serde_json::from_slice::<Value>(&sent.body)?,
             json!({
                 "model": model,
+                "provider": {"zdr": true, "data_collection": "deny"},
                 "questions": {"decision": {
                     "type": "choice",
                     "instructions": "What does this need?",
@@ -454,5 +486,24 @@ fn native_help_example_is_a_command_that_proposes_ask() {
         assert_eq!(capability, "decide.ask");
         assert_eq!(input["answers"], json!(["reply", "escalate", "ignore"]));
         assert_eq!(input["text"], "$message");
+    }
+}
+
+#[test]
+fn native_ask_help_says_where_the_text_goes_and_what_lunas_vendor_may_do() {
+    for flag in ["--help", "-h"] {
+        let CommandRunOutcome::Rendered { stdout, status, .. } =
+            command::<Decide>(&["ask".to_owned(), flag.to_owned()], false)
+        else {
+            panic!("help must render");
+        };
+        assert_eq!(status, 0);
+        let words = stdout.split_whitespace().collect::<Vec<_>>().join(" ");
+        for promise in [
+            "It goes to OpenRouter with the question, and OpenRouter is asked to use only a vendor that promises not to keep them",
+            "Use jev for private text: luna's vendor may keep any text, flagged or not, to look for abuse",
+        ] {
+            assert!(words.contains(promise), "{flag}: {stdout}");
+        }
     }
 }
