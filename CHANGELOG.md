@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-25
+
+### Changed
+
+- **Breaking:** `decide` posts to `/api/v1/decisions`, so a policy that names `/api/alpha/decisions` must be updated with it.
+- `decide` asks OpenRouter to use only a vendor that promises not to keep the text, and `decide ask --help` says that the `luna` model's vendor may still keep it to look for abuse.
+- A 404 from OpenRouter now says that it offered no vendor that promises not to keep the text.
+
 ## [0.2.0] - 2026-12-15
 
 ### Added
