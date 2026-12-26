@@ -20,7 +20,12 @@ const MAX_LABELS: usize = 32;
 const MAX_LABEL_BYTES: usize = 128;
 const MAX_TEXT_BYTES: usize = 16 * 1024;
 const TOLERANCE: f64 = 0.01;
-const EXAMPLE: &str = r#"Example:
+const CHOOSE_EXAMPLE: &str = r#"Example:
+  decide choose '{"backend":"openrouter-jev","model":"typesafe/jev-1.13","evidence":[{"tool":"bash","outcome":"failure","ageMs":17,"bytes":512,"pinned":false}],"labels":["retry","stop"],"requireProbabilities":false}'
+
+One request sends recorded tool facts and labels to OpenRouter. No free text is accepted.
+The choice is advice, never a permission."#;
+const ASK_EXAMPLE: &str = r#"Example:
   decide ask --question "What does this message need?" \
     --answer reply --answer escalate --answer ignore --text "$message"
 
@@ -29,7 +34,7 @@ It prints one JSON line; branch on its "choice":
 "probabilities" appears when the model returns them. The choice is advice, never a permission."#;
 
 #[derive(Parser)]
-#[command(name = "decide", version, subcommand_required = true, after_help = EXAMPLE)]
+#[command(name = "decide", version, subcommand_required = true, after_help = ASK_EXAMPLE)]
 pub struct Args {
     #[command(subcommand)]
     action: Action,
@@ -38,9 +43,10 @@ pub struct Args {
 #[derive(Subcommand)]
 enum Action {
     /// Choose a label for recorded tool facts, from one JSON request
+    #[command(after_help = CHOOSE_EXAMPLE)]
     Choose { request: String },
     /// Answer your own multiple-choice question about a short text
-    #[command(after_help = EXAMPLE)]
+    #[command(after_help = ASK_EXAMPLE)]
     Ask(AskArgs),
 }
 
@@ -89,8 +95,18 @@ impl Provider for Decide {
     fn propose(args: Args, _stdin_piped: bool) -> Result<Proposal<Self>, Usage> {
         match args.action {
             Action::Choose { request } => {
-                let input = serde_json::from_str(&request)
-                    .map_err(|_| Usage::new("decide choose: expected a JSON request"))?;
+                let input = serde_json::from_str(&request).map_err(|error| {
+                    // A field error can precede broken syntax later in the request.
+                    if error.is_data()
+                        && serde_json::from_str::<serde::de::IgnoredAny>(&request).is_ok()
+                    {
+                        Usage::new(format!(
+                            "decide choose: expected an object with backend, model, evidence (1 to {MAX_RECORDS} records), labels and requireProbabilities. See the example in decide choose --help"
+                        ))
+                    } else {
+                        Usage::new("decide choose: invalid JSON. See the example in decide choose --help")
+                    }
+                })?;
                 Ok(Proposal::to::<Choose>(input))
             }
             Action::Ask(AskArgs {
@@ -176,9 +192,10 @@ enum Outcome {
     Absent,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DecideError {
     InvalidInput,
+    InvalidFields(InputErrors),
     UnsupportedProfile,
     InvalidResponse,
     Transport,
@@ -194,6 +211,7 @@ impl fmt::Display for DecideError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::InvalidInput => "invalid decision input",
+            Self::InvalidFields(errors) => return errors.fmt(f),
             Self::UnsupportedProfile => "unsupported decision profile",
             Self::InvalidResponse => "invalid decision response",
             Self::Transport => "decision transport failed",
@@ -212,7 +230,7 @@ impl fmt::Display for DecideError {
 impl Failure for DecideError {
     fn code(&self) -> Code {
         match self {
-            Self::InvalidInput => Code::INVALID_INPUT,
+            Self::InvalidInput | Self::InvalidFields(_) => Code::INVALID_INPUT,
             Self::UnsupportedProfile => Code::new("unsupported-profile"),
             Self::InvalidResponse => Code::new("invalid-response"),
             Self::Transport => Code::new("http-failed"),
@@ -222,6 +240,96 @@ impl Failure for DecideError {
             Self::Budget => Code::new("budget-exhausted"),
             Self::NoZeroRetentionVendor => Code::new("no-zero-retention-vendor"),
             Self::Unavailable => Code::new("unavailable"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InputErrors {
+    issues: Vec<InputIssue>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InputIssue {
+    EvidenceCount,
+    BlankQuestion,
+    LongQuestion,
+    BlankText,
+    LongText,
+    Count(LabelField),
+    Duplicate(LabelField),
+    InvalidLabel(LabelField),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LabelField {
+    Answers,
+    Labels,
+}
+
+impl fmt::Display for LabelField {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Answers => "--answer",
+            Self::Labels => "labels",
+        })
+    }
+}
+
+impl fmt::Display for InputErrors {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (index, issue) in self.issues.iter().enumerate() {
+            if index != 0 {
+                writeln!(f)?;
+            }
+            match issue {
+                InputIssue::EvidenceCount => {
+                    write!(f, "evidence must contain 1 to {MAX_RECORDS} records")
+                }
+                InputIssue::BlankQuestion => f.write_str("--question must not be blank"),
+                InputIssue::LongQuestion => write!(
+                    f,
+                    "--question must be at most {} KiB",
+                    MAX_TEXT_BYTES / 1024
+                ),
+                InputIssue::BlankText => f.write_str("--text must not be blank"),
+                InputIssue::LongText => {
+                    write!(f, "--text must be at most {} KiB", MAX_TEXT_BYTES / 1024)
+                }
+                InputIssue::Count(field) => write!(f, "{field}: supply 2 to {MAX_LABELS} values"),
+                InputIssue::Duplicate(field) => write!(f, "{field}: remove duplicate values"),
+                InputIssue::InvalidLabel(field) => write!(
+                    f,
+                    "{field}: use 1 to {MAX_LABEL_BYTES} ASCII letters, digits, '-', '_' or '.' per value"
+                ),
+            }?;
+        }
+        Ok(())
+    }
+}
+
+impl InputErrors {
+    fn check_labels(mut self, field: LabelField, labels: &[String]) -> Result<(), DecideError> {
+        if !(2..=MAX_LABELS).contains(&labels.len()) {
+            self.issues.push(InputIssue::Count(field));
+        }
+        let mut seen = BTreeSet::new();
+        if labels.iter().any(|label| !seen.insert(label)) {
+            self.issues.push(InputIssue::Duplicate(field));
+        }
+        if labels.iter().any(|label| {
+            label.is_empty()
+                || label.len() > MAX_LABEL_BYTES
+                || !label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        }) {
+            self.issues.push(InputIssue::InvalidLabel(field));
+        }
+        if self.issues.is_empty() {
+            Ok(())
+        } else {
+            Err(DecideError::InvalidFields(self))
         }
     }
 }
@@ -320,9 +428,11 @@ fn choose(
     base: Base,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
 ) -> Result<Decision, DecideError> {
+    let mut errors = InputErrors::default();
     if input.evidence.is_empty() || input.evidence.len() > MAX_RECORDS {
-        return Err(DecideError::InvalidInput);
+        errors.issues.push(InputIssue::EvidenceCount);
     }
+    errors.check_labels(LabelField::Labels, &input.labels)?;
     decide(
         Question {
             backend: input.backend,
@@ -342,12 +452,23 @@ fn ask(
     base: Base,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
 ) -> Result<Decision, DecideError> {
-    if [&input.question, &input.text]
-        .iter()
-        .any(|words| words.trim().is_empty() || words.len() > MAX_TEXT_BYTES)
-    {
-        return Err(DecideError::InvalidInput);
+    let mut errors = InputErrors::default();
+    for (words, blank, long) in [
+        (
+            &input.question,
+            InputIssue::BlankQuestion,
+            InputIssue::LongQuestion,
+        ),
+        (&input.text, InputIssue::BlankText, InputIssue::LongText),
+    ] {
+        if words.trim().is_empty() {
+            errors.issues.push(blank);
+        }
+        if words.len() > MAX_TEXT_BYTES {
+            errors.issues.push(long);
+        }
     }
+    errors.check_labels(LabelField::Answers, &input.answers)?;
     decide(
         Question {
             backend: input.backend,
@@ -367,19 +488,6 @@ fn decide(
     base: Base,
     send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
 ) -> Result<Decision, DecideError> {
-    if input.labels.len() < 2
-        || input.labels.len() > MAX_LABELS
-        || input.labels.iter().any(|label| {
-            label.is_empty()
-                || label.len() > MAX_LABEL_BYTES
-                || !label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-        })
-        || input.labels.iter().collect::<BTreeSet<_>>().len() != input.labels.len()
-    {
-        return Err(DecideError::InvalidInput);
-    }
     let capable = match (input.backend.as_str(), input.model.as_str()) {
         ("openrouter-luna", LUNA) => false,
         ("openrouter-jev", JEV) => true,

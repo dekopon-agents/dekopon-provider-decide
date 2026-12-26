@@ -1,6 +1,6 @@
 use dekopon_decide_provider::Decide;
 use dekopon_provider_sdk::CommandRunOutcome;
-use dekopon_provider_sdk::provider::{Response, command};
+use dekopon_provider_sdk::provider::{Code, Response, command};
 use dekopon_provider_sdk_testkit::{Harness, HarnessError, HttpScript, Native, conformance};
 use serde_json::{Value, json};
 
@@ -428,15 +428,9 @@ fn built_ask_fails_without_a_choice_when_the_answer_was_not_offered()
 }
 
 #[test]
-fn built_ask_refuses_bad_input_before_http() -> Result<(), Box<dyn std::error::Error>> {
+fn built_ask_refuses_bad_profile_and_extra_fields_before_http()
+-> Result<(), Box<dyn std::error::Error>> {
     for (field, value) in [
-        ("question", json!("")),
-        ("question", json!("q".repeat(16 * 1024 + 1))),
-        ("text", json!(" \n")),
-        ("text", json!("t".repeat(16 * 1024 + 1))),
-        ("answers", json!(["reply"])),
-        ("answers", json!(["reply", "reply"])),
-        ("answers", json!(["reply", "https://example.com"])),
         ("model", json!("openai/gpt-6")),
         ("baseUrl", json!("https://example.com")),
         ("authorization", json!("Bearer sk-synthetic")),
@@ -451,6 +445,175 @@ fn built_ask_refuses_bad_input_before_http() -> Result<(), Box<dyn std::error::E
         assert!(!output.stderr.contains("sk-synthetic"));
     }
     Ok(())
+}
+
+fn assert_refusal(capability: &str, input: Value, expected: &str) -> Result<(), HarnessError> {
+    let output = Harness::<Decide>::get(component()).call(capability, input)?;
+    assert_eq!(output.status, 2);
+    assert!(output.stdout.is_empty());
+    assert!(output.http_calls.is_empty());
+    assert!(output.http_request.is_none());
+    assert!(output.stderr.len() <= 256);
+    assert_eq!(output.stderr, format!("{expected}\n"));
+    Ok(())
+}
+
+#[test]
+fn built_ask_explains_rejected_proposals_before_http() -> Result<(), HarnessError> {
+    for (answers, text, expected) in [
+        (&["yes"][..], "hello", "--answer: supply 2 to 32 values"),
+        (
+            &["yes", "yes"],
+            "hello",
+            "--answer: remove duplicate values",
+        ),
+        (&["yes", "no"], "", "--text must not be blank"),
+    ] {
+        let mut argv = vec!["ask", "--question", "hi"];
+        for answer in answers {
+            argv.extend(["--answer", answer]);
+        }
+        argv.extend(["--text", text]);
+        let (capability, input) = proposed(&argv);
+        assert_eq!(capability, "decide.ask");
+        assert_refusal(&capability, input, expected)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn built_ask_names_each_invalid_text_field_before_http() -> Result<(), HarnessError> {
+    for field in ["question", "text"] {
+        for (value, rule) in [
+            (" \n".to_owned(), "must not be blank"),
+            ("é".repeat(8192) + "x", "must be at most 16 KiB"),
+        ] {
+            let mut input = ask_input();
+            input[field] = json!(value);
+            assert_refusal("decide.ask", input, &format!("--{field} {rule}"))?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn built_choose_explains_evidence_limits_before_http() -> Result<(), HarnessError> {
+    for count in [0, 257] {
+        let mut request = input("openrouter-jev", "typesafe/jev-1.13", false);
+        request["evidence"] = json!(vec![request["evidence"][0].clone(); count]);
+        let (capability, input) = proposed(&["choose", &request.to_string()]);
+        assert_eq!(capability, "decide.choose");
+        assert_refusal(&capability, input, "evidence must contain 1 to 256 records")?;
+    }
+    Ok(())
+}
+
+#[test]
+fn built_both_commands_name_label_rules_without_echoing_values() -> Result<(), HarnessError> {
+    let invalid = "use 1 to 128 ASCII letters, digits, '-', '_' or '.' per value";
+    for (capability, mut request, field, name) in [
+        ("decide.ask", ask_input(), "answers", "--answer"),
+        (
+            "decide.choose",
+            input("openrouter-jev", "typesafe/jev-1.13", false),
+            "labels",
+            "labels",
+        ),
+    ] {
+        for (labels, rule) in [
+            (json!(["only"]), "supply 2 to 32 values"),
+            (
+                json!((0..33).map(|i| i.to_string()).collect::<Vec<_>>()),
+                "supply 2 to 32 values",
+            ),
+            (json!(["marker", "marker"]), "remove duplicate values"),
+            (json!(["marker", ""]), invalid),
+            (json!(["marker", "x".repeat(129)]), invalid),
+            (json!(["marker", "untrusted/value"]), invalid),
+            (json!(["marker", "é"]), invalid),
+        ] {
+            request[field] = labels;
+            assert_refusal(capability, request.clone(), &format!("{name}: {rule}"))?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn built_ask_reports_conflicts_once_each_before_http() -> Result<(), HarnessError> {
+    let mut request = ask_input();
+    request["question"] = json!(" ".repeat(16385));
+    request["text"] = json!(" ".repeat(16385));
+    request["answers"] = json!(vec!["untrusted/value"; 33]);
+    assert_refusal(
+        "decide.ask",
+        request,
+        concat!(
+            "--question must not be blank\n--question must be at most 16 KiB\n",
+            "--text must not be blank\n--text must be at most 16 KiB\n",
+            "--answer: supply 2 to 32 values\n--answer: remove duplicate values\n",
+            "--answer: use 1 to 128 ASCII letters, digits, '-', '_' or '.' per value"
+        ),
+    )
+}
+
+#[test]
+fn native_choose_help_proposes_the_quoted_request() {
+    let CommandRunOutcome::Rendered { stdout, status, .. } =
+        command::<Decide>(&["choose".into(), "--help".into()], false)
+    else {
+        panic!("help must render");
+    };
+    assert_eq!(status, 0);
+    let request = stdout
+        .lines()
+        .find_map(|line| {
+            line.trim()
+                .strip_prefix("decide choose '")?
+                .strip_suffix('\'')
+        })
+        .expect("one single-quoted request");
+    assert!(!request.contains('\''));
+    let mut parsed: Value = serde_json::from_str(request).expect("quoted JSON");
+    let (capability, proposal) = proposed(&["choose", request]);
+    assert_eq!(capability, "decide.choose");
+    assert_eq!(proposal["backend"], "openrouter-jev");
+    assert_eq!(proposal["model"], "typesafe/jev-1.13");
+    assert_eq!(proposal["labels"], json!(["retry", "stop"]));
+    assert_eq!(proposal["requireProbabilities"], false);
+    assert_eq!(proposal["evidence"].as_array().expect("records").len(), 1);
+    parsed["evidence"][0]["exitStatus"] = Value::Null;
+    assert_eq!(proposal, parsed);
+}
+
+#[test]
+fn native_choose_distinguishes_syntax_from_shape_without_echoing_input() {
+    let shape = "expected an object with backend, model, evidence (1 to 256 records), labels and requireProbabilities";
+    for (request, reason) in [
+        ("test", "invalid JSON"),
+        ("{", "invalid JSON"),
+        (r#"{"unknown":"private","#, "invalid JSON"),
+        ("{}", shape),
+        (r#"{"labels":["yes","no"]}"#, shape),
+        (r#"{"unknown":"private"}"#, shape),
+        (
+            r#"{"backend":"openrouter-jev","model":"typesafe/jev-1.13","labels":["yes","no"],"requireProbabilities":false}"#,
+            shape,
+        ),
+        (r#"{"backend":{"private":true}}"#, shape),
+    ] {
+        let CommandRunOutcome::Failed { error } =
+            command::<Decide>(&["choose".into(), request.into()], false)
+        else {
+            panic!("expected usage failure");
+        };
+        assert_eq!(error.code, Code::USAGE.as_str());
+        assert!(error.message.len() <= 160);
+        assert_eq!(
+            error.message,
+            format!("decide choose: {reason}. See the example in decide choose --help")
+        );
+    }
 }
 
 #[test]
