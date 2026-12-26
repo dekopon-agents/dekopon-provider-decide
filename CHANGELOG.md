@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-26
+
+- Follow the shared workflows at main (#18)
+- Show a working decide choose request and explain rejected inputs (#20)
+- Release from main, without a pull request (#19)
+
 ## [0.3.0] - 2026-12-25
 
 ### Changed
