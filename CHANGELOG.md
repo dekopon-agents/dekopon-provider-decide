@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-29
+
+- feat: judge piped rows with decide ask and exact OpenRouter model names (#24)
+
+## [0.7.0] - 2026-12-29
+
+- Document a choose-only Decisions setup and a caller-specific ask grant (#23)
+
+## [0.6.0] - 2026-12-29
+
+- Explain OpenRouter failures and missing decision probabilities (#22)
+
+## [0.5.0] - 2026-12-28
+
+- Report decide component setup failures in the calling tests (#21)
+
+## [0.4.0] - 2026-12-26
+
+- Follow the shared workflows at main (#18)
+- Show a working decide choose request and explain rejected inputs (#20)
+- Release from main, without a pull request (#19)
+
 ## [0.3.0] - 2026-12-25
 
 ### Changed
