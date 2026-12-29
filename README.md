@@ -19,7 +19,7 @@ export PATH="$PWD/target/local/bin:$PATH"
 python3 examples/offline/run.py
 ```
 
-The exercise checks **decide 0.3.0** with **dekopon-brokerd 0.183.0**. It copies the component and configuration, substitutes the local UID and absolute key path, and runs `dekopon-brokerd check --materialized broker.yaml` in that directory. The warnings about the ungranted `decide.ask` and having only picks are expected. This check reads local material without calling OpenRouter.
+The exercise checks the built component with **dekopon-brokerd 0.183.0**. It copies the component and configuration, substitutes the local UID and absolute key path, and runs `dekopon-brokerd check --materialized broker.yaml` in that directory. The warnings about the ungranted `decide.ask` and having only picks are expected. This check reads local material without calling OpenRouter.
 
 Before starting the broker, the exercise points the base URL, HTTP scope and key binding at the same local TLS server and trusts its temporary certificate. It sends this first command through the broker as `pilot` on agent `scout` (the `decide` command runs inside Dekopon).
 
@@ -35,6 +35,7 @@ pilot decide choose retry (1 POST)
 pilot decide ask ungranted (0 POST)
 With ask.cedar
 pilot decide ask reply (1 POST)
+pilot decide ask yes (2 POST)
 observer decide choose retry (1 POST)
 observer decide ask ungranted (0 POST)
 Different destination
@@ -48,20 +49,61 @@ The exercise does these steps in disposable copies with `offline-placeholder`. N
 1. Put [broker.yaml](examples/offline/broker.yaml), [secrets.yaml](examples/offline/secrets.yaml) and the component together. Copy [choose.cedar](examples/offline/choose.cedar) alone to `policy.cedar`. The gateway attests the fictional callers `pilot` and `observer`. Both can prompt `scout`, run `decide.choose` and use this secret for that command. Any process under the mapped UID can act as the gateway. Outside the exercise, keep that UID separate from the broker UID.
 2. Provision the map's `secureFile` privately. In a writable staging mount at `/run/decide` (0700, broker-owned), the operator can run `dekopon-brokerd --config broker.yaml secret set drn:secret:example/decisions` as the broker UID and enter the key at the hidden prompt. Mount the resulting regular file (0600) read-only at `/run/decide/key` in the broker alone. Keep the value out of the gateway, agent workspace, Wasm, configuration and command arguments.
 3. Select the secret by name under `agents.scout.credentials.decide.pick`. Neither command names a key, so the broker selects the single pick that Cedar's `secret.use` permits for the caller and capability. Zero or several eligible picks cause refusal. All callers sharing a key draw on the same OpenRouter account's credits and key limits. Separate Cedar permissions do not split billing.
-4. Configure limits for both commands. Each invocation allows one HTTPS POST to `https://openrouter.ai/api/v1/decisions` within 15 seconds, 65,536 request bytes and 16,384 response bytes. The broker checks the destination before injecting the bearer header. The last exercise changes only the base URL's port and checks that the second listener receives no connection.
+4. Allow HTTPS POSTs to `https://openrouter.ai/api/v1/decisions`. The broker checks the destination before injecting the bearer header. The last exercise changes only the base URL's port and checks that the second listener receives no connection.
+
+The example sizes the shared limits for a list. A `choose` invocation still makes at most one request.
+
+| Setting | Why |
+| --- | --- |
+| `http.maxRequests: 32` | Allow all batches in a command. |
+| Binding `maxInjections: 32` | Allow the broker to add the key to each POST. The default is one use per command and stops the second POST. |
+| `http.maxRequestBytes: 65536` | Allow a full evidence request for `choose`. The smaller `ask` body limit keeps the model readable by policy. |
+| `http.maxResponseBytes: 65536` | Leave room for all the answers and their probabilities. |
+| `timeoutMs: 60000` | Give the command one minute, including reading input and finishing a request already in progress. |
+| `hostLimits.maxTimeoutMs: 60000` | Raise the broker's default 30-second ceiling. It refuses to start if a timeout exceeds the ceiling. |
 
 ## Opt in to free text
 
-The HTTP limits and bearer binding cover both commands. Only Cedar grants access. Both commands are labelled read-only, so name each action explicitly. The exercise appends [ask.cedar](examples/offline/ask.cedar) to the temporary policy to allow **only pilot via scout** to run `decide.ask` and use the key for it. The entire question, answer labels and supplied text leave the installation on a real request, including any chat content placed in them. Review [what happens to the text](#what-happens-to-the-text) before opting in.
+The HTTP limits and bearer binding cover both commands. Only Cedar grants access. Both commands are labelled read-only, so name each action explicitly. The exercise appends [ask.cedar](examples/offline/ask.cedar) to the temporary policy to allow **only pilot via scout** to run `decide.ask` and use the key for it. The entire question, labels, meanings and supplied rows or text leave the installation on a real request, including any chat content placed in them. Review [what happens to the text](#what-happens-to-the-text) before opting in.
 
 ## `decide ask`
 
 ```sh
-decide ask --question "What does this message need?" \
-  --answer reply --answer escalate --answer ignore --text "$message"
+gh pr list -R owner/repo --json number,title --jq '.[]' \
+  | decide ask --question "Would somebody using the app notice this change?" > judged || status=$?
+jq -r 'select(.probabilities[.choice]? >= 0.9) | .row.number' < judged
+jq -c 'select((.probabilities[.choice]? // 0) < 0.9) | .row' < judged
+exit "${status:-0}"
 ```
 
-OpenRouter receives the question and text, each nonblank and at most 16 KiB. Answers follow the label rule below. `--model` is `jev` (default) or `luna`. The command proposes `{backend, model, question, answers, text}` using the two pairs below, so policy can read the model. A URL or credential in the question or text is only words. Neither can set the destination or authentication. Probabilities are printed when returned and never required.
+The first filter prints numbers for confident answers either way. The second keeps the rows to review, including refusals. Each answer concerns one row's own words. Use `jq` or `grep` for counting, exact matching and comparing rows.
+
+```json
+{"choice":"yes","probabilities":{"no":0.03,"yes":0.97},"backend":"openrouter","model":"typesafe/jev-1.13-20260917","row":{"number":1412,"title":"Answers keep their tables"}}
+```
+
+Pipe one nonblank UTF-8 line per row. Output follows input order. A JSON object comes back byte for byte in `row`. Anything else comes back as a JSON string. To judge one text, use `--text`. It ignores any pipe and omits `row`.
+
+```sh
+decide ask --question "What does this need?" --text "$message" \
+  --answer reply --answer 'escalate=Needs immediate attention' --answer ignore
+```
+
+Give no answers for yes or no, or give 2–32 distinct labels following the rule for `choose`. The first `=` separates a label from its meaning. A plain label is its own meaning.
+
+Use the exact `--model` name from [OpenRouter's decision models](https://openrouter.ai/api/v1/models?output_modalities=decisions). The default is `typesafe/jev-1.13`. Short names and moving `~` aliases are refused. The operator's policy decides which models are allowed. The proposal contains `{backend, model, question, answers, text}` with backend `openrouter` and null text for a pipe. The resolved name must match the request, optionally with a release date such as `-20260917`. A requested `:free` suffix may be absent from the reply.
+
+All rows are checked before the first POST. Each request packs as many whole rows as fit in 16,384 encoded bytes, up to 32. The question and criteria repeat for each row. Keys restart at `r1` in each batch. Each `state.rows` value is text, even for JSON input, so numbers and nulls inside a row cannot make the body unreadable to policy. Each question ends with its own instruction such as `Answer for row r1 only.` Rows in the same request are visible to the model together.
+
+| Exit | Result |
+| --- | --- |
+| 0 | All rows answered, including any “no”. |
+| 1 | The model declined rows, or a request failed. Declined rows print `refused: true` and processing continues. |
+| 2 | Invalid input or more than 32 requests needed. Nothing sent. |
+| 75 | Busy or rate limited. Check stderr for a wait. |
+| 124 | Timed out. No new request starts 45 seconds or more after the command starts, including input time. |
+
+A failed request stops the command without retry. One malformed answer invalidates the batch. Keep the printed lines and resume at the next row, numbered from one. The provider reports that number on stderr for a pipe. A broker policy, request limit or deadline can stop a call with its own diagnostic instead. A deployment allowing only one request can still judge a single batch. On a longer list the first batch's output survives.
 
 ## `decide choose`
 
@@ -69,15 +111,17 @@ Input is `{backend, model, evidence, labels, requireProbabilities}`. The two all
 
 ## What happens to the text
 
-Every request, from either command and for either model, carries `"provider": {"zdr": true, "data_collection": "deny"}`: OpenRouter is asked to use only a vendor that promises not to keep what it is sent. The two models differ, as OpenRouter's [list of zero-retention endpoints](https://openrouter.ai/api/v1/endpoints/zdr) showed on 2026-12-24:
+Every request, from either command for every model, carries `"provider": {"zdr": true, "data_collection": "deny"}`: OpenRouter is asked to use only a vendor that promises not to keep what it is sent. For example, OpenRouter's [list of zero-retention endpoints](https://openrouter.ai/api/v1/endpoints/zdr) showed these differences on 2026-12-24.
 
-- `jev` has an endpoint there without safety retention, and with both fields set its text goes only to an endpoint like that. Use it for private text.
-- `luna` has one endpoint, with safety retention: its vendor may keep any text, flagged or not, to look for abuse. The two fields do not prevent that unless the OpenRouter account is set to "ZDR only", which refuses `luna` instead.
+- `typesafe/jev-1.13` has an endpoint there without safety retention, and with both fields set its text goes only to an endpoint like that. Use it for private text.
+- `openai/gpt-6-luna-decisions` has one endpoint with safety retention. OpenAI's vendor may keep any text, flagged or not, to look for abuse. The two fields do not prevent that unless the OpenRouter account is set to "ZDR only", which refuses that model instead.
 
 A 404 from OpenRouter is reported as no vendor offering that promise. OpenRouter [may itself keep content it flags as abuse material](https://openrouter.ai/docs/guides/features/zdr), even on zero-retention traffic.
 
 ## Request and answer
 
-The adapter POSTs to `/api/v1/decisions`, with a single keyed `decision` choice question, stable labels as criteria and evidence as state; `ask` sends its question as the instructions and its text as the state. The answer is exactly one JSON line for either command: success `{choice, probabilities?, backend, model}` or refusal `{refused:true, reason, backend, model}`. `model` on response is the resolved model when HTTP succeeded. A distribution is present only when returned by the native endpoint, must cover exactly the offered labels with finite values in [0,1] and total within **0.01** of 1. Missing probabilities are not fabricated. Invalid input, malformed output, unknown choice, unsupported profile, and network failures produce bounded errors. A missing or null *required* distribution produces a refusal without a choice. Jev's [OpenRouter Decisions reference](https://openrouter.ai/docs/api/api-reference/decisions/submit-a-decisions-request), read 2026-12-24, shows optional probabilities on a choice answer and resolved model `typesafe/jev-1.13-20260917`. Luna's slug comes from IDEA-0009 research (2026-10-07); its probability support remains unverified pending a separately authorized live probe. Requests requiring probabilities on Luna refuse **before HTTP**. A missing/null required Jev distribution refuses after HTTP. No vendor refusal wire variant is assumed. A decision cannot grant permission; Cedar evaluates separately.
+Both commands POST to `/api/v1/decisions`. For `choose` the state is evidence, and for `ask --text` it is the text. Both use a single question keyed `decision`. A choice question maps each label to its meaning in `criteria`. Yes or no uses `noul`, the probability of yes. At 0.5 or higher the choice is yes. The probability of no is its complement rounded to six decimal places.
 
-The single host HTTP call consumes the broker's invocation limits. There is no guest retry, independent budget, or cross-invocation allowance. Offline fixture tests do not establish the real vendor's behavior.
+A success has `{choice, probabilities?, backend, model}`. A refusal has `{refused:true, reason, backend, model}` and no choice. A piped answer also has `row`. The output model is the resolved name after HTTP success. Choice probabilities, when supplied, must cover exactly the offered labels, be finite and in [0,1], and total 1 within **0.01**. Missing or null probabilities are omitted.
+
+Only `choose` can require probabilities. Jev's [Decisions reference](https://openrouter.ai/docs/api/api-reference/decisions/submit-a-decisions-request) shows optional choice probabilities. A missing required distribution for Jev produces a refusal after HTTP. Luna's probability support is unverified, so requiring probabilities with Luna produces a refusal before HTTP. Offline tests do not establish live vendor behavior. All decisions are advisory. Cedar evaluates permissions separately.
