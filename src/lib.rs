@@ -20,6 +20,7 @@ const MAX_LABELS: usize = 32;
 const MAX_LABEL_BYTES: usize = 128;
 const MAX_TEXT_BYTES: usize = 16 * 1024;
 const TOLERANCE: f64 = 0.01;
+const EXIT_HELP: &str = "Exit 75: busy or rate limited; stderr gives the wait when the service named one. Exit 124: time ran out.";
 const CHOOSE_EXAMPLE: &str = r#"Example:
   decide choose '{"backend":"openrouter-jev","model":"typesafe/jev-1.13","evidence":[{"tool":"bash","outcome":"failure","ageMs":17,"bytes":512,"pinned":false}],"labels":["retry","stop"],"requireProbabilities":false}'
 
@@ -43,10 +44,10 @@ pub struct Args {
 #[derive(Subcommand)]
 enum Action {
     /// Choose a label for recorded tool facts, from one JSON request
-    #[command(after_help = CHOOSE_EXAMPLE)]
+    #[command(after_help = format!("{CHOOSE_EXAMPLE}\n{EXIT_HELP}"))]
     Choose { request: String },
     /// Answer your own multiple-choice question about a short text
-    #[command(after_help = ASK_EXAMPLE)]
+    #[command(after_help = format!("{ASK_EXAMPLE}\n{EXIT_HELP}"))]
     Ask(AskArgs),
 }
 
@@ -198,13 +199,32 @@ pub enum DecideError {
     InvalidFields(InputErrors),
     UnsupportedProfile,
     InvalidResponse,
-    Transport,
+    Transport(HttpErrorCode),
     Denied,
     Timeout,
-    Throttled,
+    KeyRefused(OpenRouterError),
+    InsufficientCredits(OpenRouterError),
+    Rejected(OpenRouterError),
+    Throttled(OpenRouterError, Option<String>),
     Budget,
     NoZeroRetentionVendor,
-    Unavailable,
+    Unavailable(OpenRouterError),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenRouterError {
+    status: u16,
+    reason: Option<String>,
+}
+
+impl fmt::Display for OpenRouterError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "OpenRouter answered {}", self.status)?;
+        if let Some(reason) = &self.reason {
+            write!(f, ": {reason}")?;
+        }
+        Ok(())
+    }
 }
 
 impl fmt::Display for DecideError {
@@ -214,15 +234,22 @@ impl fmt::Display for DecideError {
             Self::InvalidFields(errors) => return errors.fmt(f),
             Self::UnsupportedProfile => "unsupported decision profile",
             Self::InvalidResponse => "invalid decision response",
-            Self::Transport => "decision transport failed",
+            Self::Transport(code @ (HttpErrorCode::Protocol | HttpErrorCode::Internal)) => {
+                return write!(f, "the connection to OpenRouter failed ({code})");
+            }
+            Self::Transport(code) => return write!(f, "OpenRouter couldn't be reached ({code})"),
             Self::Denied => "decision egress denied",
             Self::Timeout => "decision request timed out",
-            Self::Throttled => "decision request throttled",
+            Self::KeyRefused(error) => return write!(f, "{error}. The key was refused: ask the operator"),
+            Self::InsufficientCredits(error) => return write!(f, "{error}. The credits are spent: ask the operator"),
+            Self::Rejected(error) => return error.fmt(f),
+            Self::Throttled(error, Some(wait)) => return write!(f, "{error}. Try again after {wait}"),
+            Self::Throttled(error, None) => return write!(f, "{error}. Try again later"),
             Self::Budget => "decision invocation budget exhausted",
             Self::NoZeroRetentionVendor => {
                 "OpenRouter answered 404: it offered no vendor that promises not to keep the text; if this repeats, ask the operator to check the model and baseUrl"
             }
-            Self::Unavailable => "decision endpoint returned an error status",
+            Self::Unavailable(error) => return write!(f, "{error}. Trying again later may help"),
         })
     }
 }
@@ -233,13 +260,16 @@ impl Failure for DecideError {
             Self::InvalidInput | Self::InvalidFields(_) => Code::INVALID_INPUT,
             Self::UnsupportedProfile => Code::new("unsupported-profile"),
             Self::InvalidResponse => Code::new("invalid-response"),
-            Self::Transport => Code::new("http-failed"),
+            Self::Transport(_) => Code::new("http-failed"),
             Self::Denied => Code::new("egress-denied"),
-            Self::Timeout => Code::new("timeout"),
-            Self::Throttled => Code::new("throttled"),
+            Self::Timeout => Code::new("timeout").exiting(124),
+            Self::KeyRefused(_) => Code::new("key-refused"),
+            Self::InsufficientCredits(_) => Code::new("insufficient-credits"),
+            Self::Rejected(_) => Code::new("rejected"),
+            Self::Throttled(..) => Code::new("throttled").exiting(75),
             Self::Budget => Code::new("budget-exhausted"),
             Self::NoZeroRetentionVendor => Code::new("no-zero-retention-vendor"),
-            Self::Unavailable => Code::new("unavailable"),
+            Self::Unavailable(_) => Code::new("unavailable"),
         }
     }
 }
@@ -410,17 +440,10 @@ enum Decision {
     },
     Refusal {
         refused: bool,
+        reason: &'static str,
         backend: String,
         model: String,
     },
-}
-
-fn refusal(input: &Question) -> Decision {
-    Decision::Refusal {
-        refused: true,
-        backend: input.backend.clone(),
-        model: input.model.clone(),
-    }
 }
 
 fn choose(
@@ -494,7 +517,12 @@ fn decide(
         _ => return Err(DecideError::UnsupportedProfile),
     };
     if input.require_probabilities && !capable {
-        return Ok(refusal(&input));
+        return Ok(Decision::Refusal {
+            refused: true,
+            reason: "probability support for this model is unverified, so nothing was sent",
+            backend: input.backend,
+            model: input.model,
+        });
     }
     let criteria: std::collections::BTreeMap<_, _> = input
         .labels
@@ -520,10 +548,8 @@ fn decide(
     let response = send(request).map_err(http_error)?;
     match response.status {
         200..=299 => (),
-        401 | 403 => return Err(DecideError::Denied),
         404 => return Err(DecideError::NoZeroRetentionVendor),
-        429 => return Err(DecideError::Throttled),
-        _ => return Err(DecideError::Unavailable),
+        _ => return Err(status_error(&response)),
     }
     let wire: Value =
         serde_json::from_slice(&response.body).map_err(|_| DecideError::InvalidResponse)?;
@@ -576,6 +602,7 @@ fn decide(
     if input.require_probabilities && probabilities.is_none() {
         return Ok(Decision::Refusal {
             refused: true,
+            reason: "the model answered without probabilities",
             backend: input.backend,
             model: resolved.to_owned(),
         });
@@ -588,6 +615,53 @@ fn decide(
     })
 }
 
+fn one_line(text: &str) -> Option<String> {
+    let mut chars = text.trim().chars().map(|c| {
+        if c.is_control() || matches!(c, '\u{2028}' | '\u{2029}') {
+            ' '
+        } else {
+            c
+        }
+    });
+    let mut line: String = chars.by_ref().take(300).collect();
+    if chars.next().is_some() {
+        line.push('…');
+    }
+    (!line.trim().is_empty()).then_some(line)
+}
+
+fn status_error(response: &Response) -> DecideError {
+    let status = response.status;
+    let reason = match serde_json::from_slice::<Value>(&response.body) {
+        Ok(body) => body
+            .pointer("/error/message")
+            .and_then(Value::as_str)
+            .and_then(one_line),
+        Err(_) => None,
+    };
+    let error = OpenRouterError { status, reason };
+    let wait = response
+        .headers
+        .iter()
+        .find(|header| header.name.eq_ignore_ascii_case("retry-after"))
+        .and_then(|header| one_line(&String::from_utf8_lossy(&header.value)))
+        .map(|value| {
+            if value.bytes().all(|b| b.is_ascii_digit()) {
+                format!("{value} seconds")
+            } else {
+                value
+            }
+        });
+    match status {
+        401 => DecideError::KeyRefused(error),
+        429 => DecideError::Throttled(error, wait),
+        402 | 503 if wait.is_some() => DecideError::Throttled(error, wait),
+        402 => DecideError::InsufficientCredits(error),
+        408 | 500..=599 => DecideError::Unavailable(error),
+        _ => DecideError::Rejected(error),
+    }
+}
+
 fn http_error(error: HttpError) -> DecideError {
     match error.code {
         HttpErrorCode::Denied => DecideError::Denied,
@@ -595,7 +669,7 @@ fn http_error(error: HttpError) -> DecideError {
         HttpErrorCode::HostCallLimit
         | HttpErrorCode::RequestTooLarge
         | HttpErrorCode::ResponseTooLarge => DecideError::Budget,
-        _ => DecideError::Transport,
+        code => DecideError::Transport(code),
     }
 }
 
@@ -642,8 +716,68 @@ mod tests {
             ));
             Err(error(HttpErrorCode::Timeout))
         });
-        assert!(matches!(result, Err(DecideError::Timeout)));
+        let failure = result.err().expect("timeout");
+        assert_eq!(failure, DecideError::Timeout);
+        assert_eq!(failure.code().status().get(), 124);
+        assert_eq!(failure.to_string(), "decision request timed out");
         assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn native_transport_failures_name_only_the_code() {
+        for (code, message) in [
+            (HttpErrorCode::Dns, "OpenRouter couldn't be reached (dns)"),
+            (
+                HttpErrorCode::Connect,
+                "OpenRouter couldn't be reached (connect)",
+            ),
+            (HttpErrorCode::Tls, "OpenRouter couldn't be reached (tls)"),
+            (
+                HttpErrorCode::Protocol,
+                "the connection to OpenRouter failed (protocol)",
+            ),
+            (
+                HttpErrorCode::Internal,
+                "the connection to OpenRouter failed (internal)",
+            ),
+        ] {
+            let failure = choose(input("openrouter-jev", JEV), OPENROUTER, &mut |_| {
+                Err(error(code))
+            })
+            .err()
+            .expect("transport failure");
+            assert_eq!(failure, DecideError::Transport(code));
+            assert_eq!(failure.code().status().get(), 1);
+            assert_eq!(failure.to_string(), message);
+        }
+    }
+
+    #[test]
+    fn native_service_errors_are_distinct_from_broker_denial() {
+        let reply = |status| OpenRouterError {
+            status,
+            reason: None,
+        };
+        for (status, expected) in [
+            (401, DecideError::KeyRefused(reply(401))),
+            (402, DecideError::InsufficientCredits(reply(402))),
+            (403, DecideError::Rejected(reply(403))),
+            (429, DecideError::Throttled(reply(429), None)),
+            (503, DecideError::Unavailable(reply(503))),
+        ] {
+            let failure = choose(input("openrouter-jev", JEV), OPENROUTER, &mut |_| {
+                Ok(Response {
+                    status,
+                    headers: vec![],
+                    body: vec![],
+                })
+            });
+            assert_eq!(failure.err(), Some(expected));
+        }
+        assert_eq!(
+            http_error(error(HttpErrorCode::Denied)),
+            DecideError::Denied
+        );
     }
 
     #[test]
