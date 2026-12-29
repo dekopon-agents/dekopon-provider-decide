@@ -1,5 +1,7 @@
 apiVersion: dekopon.dev/brokerd/v1alpha1
 socketPath: broker.sock
+hostLimits:
+  maxTimeoutMs: 60000
 providers: [decide-provider.wasm]
 policiesPath: policy.cedar
 secretMapPath: secrets.yaml
@@ -26,13 +28,13 @@ providerSettings:
 capabilities:
   decide:
     constraints:
-      timeoutMs: 15000
+      timeoutMs: 60000
       http:
         allowedHosts: [openrouter.ai]
         allowedMethods: [POST]
-        maxRequests: 1
+        maxRequests: 32
         maxRequestBytes: 65536
-        maxResponseBytes: 16384
+        maxResponseBytes: 65536
     capabilities:
       decide.choose: {}
       decide.ask: {}

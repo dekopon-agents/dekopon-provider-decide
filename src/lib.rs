@@ -1,16 +1,19 @@
-use clap::{Parser, Subcommand, ValueEnum};
+mod ask;
+
+use ask::ask;
+use clap::{Parser, Subcommand};
 use dekopon_provider_sdk::provider::endpoint::Base;
 use dekopon_provider_sdk::provider::{
-    Capability, Code, Failure, Http, Proposal, Provider, Settings, Stdout, Usage,
+    Capability, Code, Failure, Http, Monotonic, Proposal, Provider, Settings, Stdout, Usage, stdin,
 };
 use dekopon_provider_sdk::provider::{Header, HttpError, HttpErrorCode, Request, Response};
 use dekopon_provider_sdk::{EffectKind, RiskLevel};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::fmt;
-use std::io::Write;
+use std::io::{self, Write};
 
 const OPENROUTER: Base = Base::from_static("https://openrouter.ai");
 const LUNA: &str = "openai/gpt-6-luna-decisions";
@@ -18,7 +21,10 @@ const JEV: &str = "typesafe/jev-1.13";
 const MAX_RECORDS: usize = 256;
 const MAX_LABELS: usize = 32;
 const MAX_LABEL_BYTES: usize = 128;
-const MAX_TEXT_BYTES: usize = 16 * 1024;
+const ASK_BACKEND: &str = "openrouter";
+const MAX_REQUESTS: usize = 32;
+const EXACT_MODEL: &str = "use an exact --model name such as typesafe/jev-1.13";
+const NEED_INPUT: &str = "pipe rows to decide ask or give --text";
 const TOLERANCE: f64 = 0.01;
 const EXIT_HELP: &str = "Exit 75: busy or rate limited; stderr gives the wait when the service named one. Exit 124: time ran out.";
 const CHOOSE_EXAMPLE: &str = r#"Example:
@@ -26,16 +32,36 @@ const CHOOSE_EXAMPLE: &str = r#"Example:
 
 One request sends recorded tool facts and labels to OpenRouter. No free text is accepted.
 The choice is advice, never a permission."#;
-const ASK_EXAMPLE: &str = r#"Example:
-  decide ask --question "What does this message need?" \
-    --answer reply --answer escalate --answer ignore --text "$message"
+const ASK_HELP: &str = r#"Judge each line of a list, yes or no by default. Each answer is advice.
 
-It prints one JSON line; branch on its "choice":
-  {"choice":"reply","backend":"openrouter-jev","model":"typesafe/jev-1.13-20260917"}
-"probabilities" appears when the model returns them. The choice is advice, never a permission."#;
+  gh pr list -R owner/repo --json number,title --jq '.[]' \
+    | decide ask --question "Would somebody using the app notice this change?" > judged || status=$?
+  jq -r 'select(.probabilities[.choice]? >= 0.9) | .row.number' < judged
+  jq -c 'select((.probabilities[.choice]? // 0) < 0.9) | .row' < judged
+  exit "${status:-0}"
+
+The first jq prints numbers for confident answers either way. The second prints rows to review.
+Each JSON line has choice or refused, backend, model, the original row and probabilities when
+available. Each row is judged from its own words. Use jq or grep to count, match exactly or
+compare rows. Up to 32 OpenRouter requests carry up to 32 rows and 16,384 bytes each.
+
+Use --text to ignore a pipe and get one answer without a row field.
+  decide ask --question "What does this need?" --answer reply --answer wait="Can wait" --text "$message"
+
+--model takes an exact name from https://openrouter.ai/api/v1/models?output_modalities=decisions
+The operator's policy decides which models are allowed. OpenRouter is asked to use only a
+vendor that promises not to keep the text. OpenAI's vendor may keep any text, flagged or not,
+to look for abuse despite that request.
+
+Exit 0: every row has an answer.
+Exit 1: declined rows say refused, or a request failed. Check stderr.
+Exit 2: invalid input. Nothing was sent.
+Exit 75: busy or rate limited. Check stderr for a wait.
+Exit 124: time ran out. No new request starts after 45 seconds.
+After a failed request restart at the first unprinted row."#;
 
 #[derive(Parser)]
-#[command(name = "decide", version, subcommand_required = true, after_help = ASK_EXAMPLE)]
+#[command(name = "decide", version, subcommand_required = true, after_help = ASK_HELP)]
 pub struct Args {
     #[command(subcommand)]
     action: Action,
@@ -46,42 +72,37 @@ enum Action {
     /// Choose a label for recorded tool facts, from one JSON request
     #[command(after_help = format!("{CHOOSE_EXAMPLE}\n{EXIT_HELP}"))]
     Choose { request: String },
-    /// Answer your own multiple-choice question about a short text
-    #[command(after_help = format!("{ASK_EXAMPLE}\n{EXIT_HELP}"))]
+    /// Judge piped rows or one --text with OpenRouter, yes or no or one of your labels
+    #[command(after_help = ASK_HELP)]
     Ask(AskArgs),
 }
 
 #[derive(clap::Args)]
 struct AskArgs {
-    /// The question to answer, up to 16 KiB
+    /// Ask this question about each row
     #[arg(long, allow_hyphen_values = true)]
     question: String,
-    /// A possible answer; give 2 to 32, each up to 128 letters, digits, '-', '_' or '.'
-    #[arg(long = "answer", required = true, allow_hyphen_values = true)]
+    /// Give 2 to 32 labels of 1 to 128 ASCII letters, digits, '-', '_' or '.', or omit for yes or no
+    #[arg(
+        long = "answer",
+        value_name = "LABEL[=MEANING]",
+        allow_hyphen_values = true
+    )]
     answers: Vec<String>,
-    /// The text to judge, up to 16 KiB. It goes to OpenRouter with the question, and OpenRouter is
-    /// asked to use only a vendor that promises not to keep them
+    /// Send this text to OpenRouter with the question and ignore stdin
     #[arg(long, allow_hyphen_values = true)]
-    text: String,
-    /// The decision model to ask. Use jev for private text: luna's vendor may keep any text, flagged
-    /// or not, to look for abuse
-    #[arg(long, value_enum, default_value_t = Model::Jev)]
-    model: Model,
+    text: Option<String>,
+    /// Exact decision model. See the list, policy and retention notes below
+    #[arg(long, default_value = JEV)]
+    model: String,
 }
 
-#[derive(Clone, Copy, ValueEnum)]
-enum Model {
-    Jev,
-    Luna,
-}
-
-impl Model {
-    fn profile(self) -> (&'static str, &'static str) {
-        match self {
-            Self::Jev => ("openrouter-jev", JEV),
-            Self::Luna => ("openrouter-luna", LUNA),
-        }
-    }
+fn exact_model(name: &str) -> bool {
+    !name.starts_with('~')
+        && !name.contains(char::is_whitespace)
+        && name
+            .split_once('/')
+            .is_some_and(|(vendor, model)| !vendor.is_empty() && !model.is_empty())
 }
 
 pub struct Decide;
@@ -89,11 +110,12 @@ pub struct Decide;
 impl Provider for Decide {
     const ID: &'static str = "decide";
     const COMMAND_WORDS: &'static [&'static str] = &["decide"];
-    const DESCRIPTION: &'static str = "Choose an advisory label via native OpenRouter Decisions";
+    const DESCRIPTION: &'static str =
+        "Judge rows or choose an advisory label via OpenRouter Decisions";
     type Args = Args;
     type Capabilities = (Choose, Ask);
 
-    fn propose(args: Args, _stdin_piped: bool) -> Result<Proposal<Self>, Usage> {
+    fn propose(args: Args, stdin_piped: bool) -> Result<Proposal<Self>, Usage> {
         match args.action {
             Action::Choose { request } => {
                 let input = serde_json::from_str(&request).map_err(|error| {
@@ -116,10 +138,15 @@ impl Provider for Decide {
                 text,
                 model,
             }) => {
-                let (backend, model) = model.profile();
+                if !exact_model(&model) {
+                    return Err(Usage::new(EXACT_MODEL));
+                }
+                if text.is_none() && !stdin_piped {
+                    return Err(Usage::new(NEED_INPUT));
+                }
                 Ok(Proposal::to::<Ask>(AskInput {
-                    backend: backend.to_owned(),
-                    model: model.to_owned(),
+                    backend: ASK_BACKEND.to_owned(),
+                    model,
                     question,
                     answers,
                     text,
@@ -162,7 +189,7 @@ pub struct AskInput {
     model: String,
     question: String,
     answers: Vec<String>,
-    text: String,
+    text: Option<String>,
 }
 
 #[derive(Deserialize, Serialize, JsonSchema)]
@@ -196,6 +223,26 @@ enum Outcome {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DecideError {
     InvalidInput,
+    InvalidModel,
+    NoRows,
+    EmptyRow(usize),
+    LongRow(usize),
+    InvalidUtf8(usize),
+    Read(io::ErrorKind),
+    Write(io::ErrorKind),
+    LongPrompt,
+    LongText,
+    TooManyRequests {
+        rows: usize,
+        requests: usize,
+        first: usize,
+    },
+    Declined(Option<usize>),
+    Stopped {
+        cause: Box<Self>,
+        printed: usize,
+        total: usize,
+    },
     InvalidFields(InputErrors),
     UnsupportedProfile,
     InvalidResponse,
@@ -227,9 +274,30 @@ impl fmt::Display for OpenRouterError {
     }
 }
 
+fn grouped(value: usize) -> String {
+    if value < 1000 {
+        value.to_string()
+    } else {
+        format!("{},{:03}", grouped(value / 1000), value % 1000)
+    }
+}
+
 impl fmt::Display for DecideError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::InvalidModel => EXACT_MODEL,
+            Self::NoRows => NEED_INPUT,
+            Self::EmptyRow(row) => return write!(f, "row {row} is empty"),
+            Self::LongRow(row) => return write!(f, "row {row} is too long: with the question it has to fit in 16,384 bytes"),
+            Self::InvalidUtf8(row) => return write!(f, "row {row} must be UTF-8"),
+            Self::Read(kind) => return write!(f, "could not read stdin ({kind})"),
+            Self::Write(kind) => return write!(f, "could not write the decision ({kind})"),
+            Self::LongPrompt => "shorten the question or answers to fit in 16,384 bytes",
+            Self::LongText => "shorten --text to fit with the question and answers in 16,384 bytes",
+            Self::TooManyRequests { rows, requests, first } => return write!(f, "{} rows need {requests} requests and one command may send {MAX_REQUESTS}. Send rows 1 to {first} first, then the rest", grouped(*rows)),
+            Self::Declined(Some(row)) => return write!(f, "the model declined row {row}. Every row is printed, and those say refused"),
+            Self::Declined(None) => "the model declined this text",
+            Self::Stopped { cause, printed, total } => return write!(f, "{cause}. {printed} of {total} rows are printed: start again at row {}", printed + 1),
             Self::InvalidInput => "invalid decision input",
             Self::InvalidFields(errors) => return errors.fmt(f),
             Self::UnsupportedProfile => "unsupported decision profile",
@@ -257,7 +325,19 @@ impl fmt::Display for DecideError {
 impl Failure for DecideError {
     fn code(&self) -> Code {
         match self {
-            Self::InvalidInput | Self::InvalidFields(_) => Code::INVALID_INPUT,
+            Self::Stopped { cause, .. } => cause.code(),
+            Self::Declined(_) => Code::new("declined"),
+            Self::Read(_) | Self::Write(_) => Code::new("stream-failed"),
+            Self::InvalidModel
+            | Self::NoRows
+            | Self::EmptyRow(_)
+            | Self::LongRow(_)
+            | Self::InvalidUtf8(_)
+            | Self::LongPrompt
+            | Self::LongText
+            | Self::TooManyRequests { .. }
+            | Self::InvalidInput
+            | Self::InvalidFields(_) => Code::INVALID_INPUT,
             Self::UnsupportedProfile => Code::new("unsupported-profile"),
             Self::InvalidResponse => Code::new("invalid-response"),
             Self::Transport(_) => Code::new("http-failed"),
@@ -283,9 +363,7 @@ pub struct InputErrors {
 enum InputIssue {
     EvidenceCount,
     BlankQuestion,
-    LongQuestion,
     BlankText,
-    LongText,
     Count(LabelField),
     Duplicate(LabelField),
     InvalidLabel(LabelField),
@@ -317,15 +395,7 @@ impl fmt::Display for InputErrors {
                     write!(f, "evidence must contain 1 to {MAX_RECORDS} records")
                 }
                 InputIssue::BlankQuestion => f.write_str("--question must not be blank"),
-                InputIssue::LongQuestion => write!(
-                    f,
-                    "--question must be at most {} KiB",
-                    MAX_TEXT_BYTES / 1024
-                ),
                 InputIssue::BlankText => f.write_str("--text must not be blank"),
-                InputIssue::LongText => {
-                    write!(f, "--text must be at most {} KiB", MAX_TEXT_BYTES / 1024)
-                }
                 InputIssue::Count(field) => write!(f, "{field}: supply 2 to {MAX_LABELS} values"),
                 InputIssue::Duplicate(field) => write!(f, "{field}: remove duplicate values"),
                 InputIssue::InvalidLabel(field) => write!(
@@ -339,15 +409,20 @@ impl fmt::Display for InputErrors {
 }
 
 impl InputErrors {
-    fn check_labels(mut self, field: LabelField, labels: &[String]) -> Result<(), DecideError> {
-        if !(2..=MAX_LABELS).contains(&labels.len()) {
+    fn criteria<'a>(
+        mut self,
+        field: LabelField,
+        pairs: impl ExactSizeIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<BTreeMap<&'a str, &'a str>, DecideError> {
+        let count = pairs.len();
+        if !(field == LabelField::Answers && count == 0) && !(2..=MAX_LABELS).contains(&count) {
             self.issues.push(InputIssue::Count(field));
         }
-        let mut seen = BTreeSet::new();
-        if labels.iter().any(|label| !seen.insert(label)) {
+        let criteria: BTreeMap<_, _> = pairs.collect();
+        if criteria.len() != count {
             self.issues.push(InputIssue::Duplicate(field));
         }
-        if labels.iter().any(|label| {
+        if criteria.keys().any(|label| {
             label.is_empty()
                 || label.len() > MAX_LABEL_BYTES
                 || !label
@@ -357,7 +432,7 @@ impl InputErrors {
             self.issues.push(InputIssue::InvalidLabel(field));
         }
         if self.issues.is_empty() {
-            Ok(())
+            Ok(criteria)
         } else {
             Err(DecideError::InvalidFields(self))
         }
@@ -394,22 +469,26 @@ pub struct Ask;
 impl Capability for Ask {
     type Provider = Decide;
     const NAME: &'static str = "ask";
-    const DESCRIPTION: &'static str = "Send a question and a short text to OpenRouter and choose one offered answer; advisory only";
+    const DESCRIPTION: &'static str = ASK_HELP;
     const EFFECT: EffectKind = EffectKind::ReadOnly;
     const RISK: RiskLevel = RiskLevel::Low;
     type Input = AskInput;
-    type Needs = (Settings<DecideSettings>, Http);
+    type Needs = (Settings<DecideSettings>, Http, Monotonic);
     type Error = DecideError;
 
     fn run(
         input: Self::Input,
-        (settings, http): Self::Needs,
+        (settings, http, clock): Self::Needs,
         out: &mut Stdout,
     ) -> Result<(), Self::Error> {
-        let result = ask(input, settings.into_inner().base_url, &mut |request| {
-            http.send(request)
-        })?;
-        print(&result, out)
+        ask(
+            input,
+            settings.into_inner().base_url,
+            stdin,
+            || clock.now_nanos(),
+            |request| http.send(request),
+            out,
+        )
     }
 }
 
@@ -419,22 +498,13 @@ fn print(decision: &Decision, out: &mut Stdout) -> Result<(), DecideError> {
         .map_err(|_| DecideError::InvalidResponse)
 }
 
-struct Question {
-    backend: String,
-    model: String,
-    instructions: String,
-    labels: Vec<String>,
-    state: Value,
-    require_probabilities: bool,
-}
-
 #[derive(Serialize)]
 #[serde(untagged)]
 enum Decision {
     Success {
         choice: String,
         #[serde(skip_serializing_if = "Option::is_none")]
-        probabilities: Option<std::collections::BTreeMap<String, f64>>,
+        probabilities: Option<BTreeMap<String, f64>>,
         backend: String,
         model: String,
     },
@@ -449,68 +519,19 @@ enum Decision {
 fn choose(
     input: ChooseInput,
     base: Base,
-    send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
+    send: &mut impl FnMut(Request) -> Result<Response, HttpError>,
 ) -> Result<Decision, DecideError> {
     let mut errors = InputErrors::default();
     if input.evidence.is_empty() || input.evidence.len() > MAX_RECORDS {
         errors.issues.push(InputIssue::EvidenceCount);
     }
-    errors.check_labels(LabelField::Labels, &input.labels)?;
-    decide(
-        Question {
-            backend: input.backend,
-            model: input.model,
-            instructions: "Choose the best matching label for the supplied evidence.".to_owned(),
-            labels: input.labels,
-            state: json!({"records": input.evidence}),
-            require_probabilities: input.require_probabilities,
-        },
-        base,
-        send,
-    )
-}
-
-fn ask(
-    input: AskInput,
-    base: Base,
-    send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
-) -> Result<Decision, DecideError> {
-    let mut errors = InputErrors::default();
-    for (words, blank, long) in [
-        (
-            &input.question,
-            InputIssue::BlankQuestion,
-            InputIssue::LongQuestion,
-        ),
-        (&input.text, InputIssue::BlankText, InputIssue::LongText),
-    ] {
-        if words.trim().is_empty() {
-            errors.issues.push(blank);
-        }
-        if words.len() > MAX_TEXT_BYTES {
-            errors.issues.push(long);
-        }
-    }
-    errors.check_labels(LabelField::Answers, &input.answers)?;
-    decide(
-        Question {
-            backend: input.backend,
-            model: input.model,
-            instructions: input.question,
-            labels: input.answers,
-            state: Value::String(input.text),
-            require_probabilities: false,
-        },
-        base,
-        send,
-    )
-}
-
-fn decide(
-    input: Question,
-    base: Base,
-    send: &mut dyn FnMut(Request) -> Result<Response, HttpError>,
-) -> Result<Decision, DecideError> {
+    let criteria = errors.criteria(
+        LabelField::Labels,
+        input
+            .labels
+            .iter()
+            .map(|label| (label.as_str(), label.as_str())),
+    )?;
     let capable = match (input.backend.as_str(), input.model.as_str()) {
         ("openrouter-luna", LUNA) => false,
         ("openrouter-jev", JEV) => true,
@@ -524,17 +545,45 @@ fn decide(
             model: input.model,
         });
     }
-    let criteria: std::collections::BTreeMap<_, _> = input
-        .labels
-        .iter()
-        .map(|label| (label.clone(), label.clone()))
-        .collect();
-    let body = serde_json::to_vec(&json!({
-        "model": input.model,
+    let body = body(
+        &input.model,
+        json!({"decision": {
+            "type":"choice", "instructions":"Choose the best matching label for the supplied evidence.", "criteria":criteria
+        }}),
+        json!({"records":input.evidence}),
+    );
+    let wire = post(&base, body, send)?;
+    let resolved = wire["model"].as_str().ok_or(DecideError::InvalidResponse)?;
+    if resolved.len() > 128
+        || (resolved != input.model && !resolved.starts_with(&format!("{}-", input.model)))
+    {
+        return Err(DecideError::InvalidResponse);
+    }
+    choice(
+        &wire["answers"]["decision"],
+        &criteria,
+        &input.backend,
+        resolved,
+        input.require_probabilities,
+    )
+}
+
+fn body(model: &str, questions: Value, state: Value) -> Vec<u8> {
+    json!({
+        "model": model,
         "provider": {"zdr": true, "data_collection": "deny"},
-        "questions": {"decision": {"type": "choice", "instructions": input.instructions, "criteria": criteria}},
-        "state": input.state,
-    })).map_err(|_| DecideError::InvalidInput)?;
+        "questions": questions,
+        "state": state,
+    })
+    .to_string()
+    .into_bytes()
+}
+
+fn post(
+    base: &Base,
+    body: Vec<u8>,
+    send: &mut impl FnMut(Request) -> Result<Response, HttpError>,
+) -> Result<Value, DecideError> {
     let uri = base
         .join("/api/v1/decisions")
         .map_err(|_| DecideError::InvalidInput)?;
@@ -551,20 +600,16 @@ fn decide(
         404 => return Err(DecideError::NoZeroRetentionVendor),
         _ => return Err(status_error(&response)),
     }
-    let wire: Value =
-        serde_json::from_slice(&response.body).map_err(|_| DecideError::InvalidResponse)?;
-    let resolved = wire
-        .get("model")
-        .and_then(Value::as_str)
-        .ok_or(DecideError::InvalidResponse)?;
-    if resolved.len() > 128
-        || (resolved != input.model && !resolved.starts_with(&format!("{}-", input.model)))
-    {
-        return Err(DecideError::InvalidResponse);
-    }
-    let answer = wire
-        .pointer("/answers/decision")
-        .ok_or(DecideError::InvalidResponse)?;
+    serde_json::from_slice(&response.body).map_err(|_| DecideError::InvalidResponse)
+}
+
+fn choice(
+    answer: &Value,
+    criteria: &BTreeMap<&str, &str>,
+    backend: &str,
+    resolved: &str,
+    require_probabilities: bool,
+) -> Result<Decision, DecideError> {
     if answer.get("type").and_then(Value::as_str) != Some("choice") {
         return Err(DecideError::InvalidResponse);
     }
@@ -572,17 +617,18 @@ fn decide(
         .get("choice")
         .and_then(Value::as_str)
         .ok_or(DecideError::InvalidResponse)?;
-    if !input.labels.iter().any(|label| label == choice) {
+    if !criteria.contains_key(choice) {
         return Err(DecideError::InvalidResponse);
     }
     let probabilities = match answer.get("probabilities") {
         None | Some(Value::Null) => None,
         Some(Value::Object(map)) => {
-            if map.len() != input.labels.len() || map.keys().any(|key| !input.labels.contains(key))
+            if map.len() != criteria.len()
+                || map.keys().any(|key| !criteria.contains_key(key.as_str()))
             {
                 return Err(DecideError::InvalidResponse);
             }
-            let values: std::collections::BTreeMap<String, f64> = map
+            let values: BTreeMap<String, f64> = map
                 .iter()
                 .map(|(key, value)| {
                     value
@@ -599,18 +645,18 @@ fn decide(
         }
         _ => return Err(DecideError::InvalidResponse),
     };
-    if input.require_probabilities && probabilities.is_none() {
+    if require_probabilities && probabilities.is_none() {
         return Ok(Decision::Refusal {
             refused: true,
             reason: "the model answered without probabilities",
-            backend: input.backend,
+            backend: backend.to_owned(),
             model: resolved.to_owned(),
         });
     }
     Ok(Decision::Success {
         choice: choice.to_owned(),
         probabilities,
-        backend: input.backend,
+        backend: backend.to_owned(),
         model: resolved.to_owned(),
     })
 }

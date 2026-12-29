@@ -25,7 +25,9 @@ CHOOSE = ["choose", json.dumps({
     "backend": "openrouter-jev", "model": MODEL, "evidence": [FACT],
     "labels": ["retry", "stop"], "requireProbabilities": False,
 })]
-ASK = ["ask", "--question", QUESTION, "--answer", "reply", "--answer", "ignore", "--text", TEXT]
+LIST = ["ask", "--question", QUESTION]
+ROWS = [f"Build {n} passed" for n in range(40)]
+ASK = LIST + ["--answer", "reply", "--answer", "ignore", "--text", TEXT]
 
 
 class Loopback(HTTPServer):
@@ -44,10 +46,17 @@ class Decisions(BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(length))
         authorized = self.headers.get_all("Authorization") == ["Bearer " + KEY]
         self.server.calls.append((self.headers["Host"], self.path, authorized, body))
-        choice = "retry" if isinstance(body["state"], dict) else "reply"
-        reply = json.dumps({
-            "model": MODEL, "answers": {"decision": {"type": "choice", "choice": choice}}
-        }).encode()
+        answers = {}
+        for key, question in body["questions"].items():
+            match question["type"]:
+                case "noul":
+                    answers[key] = {"type": "noul", "noul": 0.75}
+                case "choice":
+                    choice = "retry" if "retry" in question["criteria"] else "reply"
+                    answers[key] = {"type": "choice", "choice": choice}
+                case other:
+                    raise ValueError(f"unexpected question type {other}")
+        reply = json.dumps({"model": body["model"], "answers": answers}).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(reply)))
         self.end_headers()
@@ -57,24 +66,31 @@ class Decisions(BaseHTTPRequestHandler):
         pass
 
 
-def run(caller, argv):
-    # Broker v1alpha2 Run takes a length-prefixed frame and a descriptor for stdout.
+def run(caller, argv, rows):
+    # Broker v1alpha2 Run takes a length-prefixed frame and descriptors for optional stdin, then stdout.
     invocation = os.urandom(8).hex()
     request = {
         "operation": "run", "word": "decide", "argv": [{"text": a} for a in argv],
-        "invocation": invocation, "streams": {"stdin": False}, "sendsRemaining": 0,
+        "invocation": invocation, "streams": {"stdin": bool(rows)}, "sendsRemaining": 0,
         "traceParent": f"00-{os.urandom(16).hex()}-{invocation}-01",
         "attestation": {"subjects": [f"drn:fauxlack:user:demo:u{caller}"],
                         "agent": "scout", "invocation": invocation},
     }
     data = json.dumps({"apiVersion": "dekopon.dev/broker/v1alpha2", "request": request}).encode()
     reader, writer = socket.socketpair()
-    with socket.socket(socket.AF_UNIX) as broker, reader, writer:
+    source, feeder = socket.socketpair()
+    with socket.socket(socket.AF_UNIX) as broker, reader, writer, source, feeder:
         broker.settimeout(30)
         reader.settimeout(5)
         broker.connect("broker.sock")
         frame = struct.pack(">I", len(data)) + data
-        sent = socket.send_fds(broker, [frame], [writer.fileno()])
+        descriptors = [writer.fileno()]
+        if rows:
+            descriptors.insert(0, source.fileno())
+            feeder.sendall(("\n".join(rows) + "\n").encode())
+        feeder.close()
+        sent = socket.send_fds(broker, [frame], descriptors)
+        source.close()
         broker.sendall(frame[sent:])
         writer.close()
         with broker.makefile("rb") as stream:
@@ -85,9 +101,9 @@ def run(caller, argv):
             return response["outcome"], stdout.read()
 
 
-def check(server, caller, argv, expected):
+def check(server, caller, argv, expected, rows=()):
     server.calls.clear()
-    outcome, output = run(caller, argv)
+    outcome, output = run(caller, argv, rows)
     if expected == "ungranted":
         assert outcome["type"] == "rendered" and outcome["status"] == 127, outcome
         assert "decide.ask isn't granted" in outcome["stderr"], outcome
@@ -96,10 +112,27 @@ def check(server, caller, argv, expected):
         result = outcome["result"]
         assert result["outcome"] == "Denied" and result["error"] == "denied", result
         assert not output and not server.calls
+    elif rows:
+        assert outcome["result"]["outcome"] == "Succeeded", outcome
+        assert [json.loads(line) for line in output.splitlines()] == [
+            dict(choice=expected, backend="openrouter", model=MODEL,
+                 probabilities={"yes": 0.75, "no": 0.25}, row=row) for row in rows
+        ]
+        calls = []
+        for batch in (rows[:32], rows[32:]):
+            state = {f"r{i}": row for i, row in enumerate(batch, 1)}
+            questions = {key: {"type": "noul", "instructions": f"{QUESTION}\nAnswer for row {key} only."}
+                         for key in state}
+            calls.append((f"localhost:{server.server_port}", "/api/v1/decisions", True, {
+                "model": MODEL, "provider": {"data_collection": "deny", "zdr": True},
+                "questions": questions, "state": {"rows": state},
+            }))
+        assert server.calls == calls, server.calls
     else:
         assert outcome["result"]["outcome"] == "Succeeded", outcome
-        assert json.loads(output) == dict(choice=expected, backend="openrouter-jev", model=MODEL)
         choose = argv == CHOOSE
+        backend = "openrouter-jev" if choose else "openrouter"
+        assert json.loads(output) == dict(choice=expected, backend=backend, model=MODEL)
         question = {
             "type": "choice",
             "instructions": "Choose the best matching label for the supplied evidence." if choose else QUESTION,
@@ -156,7 +189,10 @@ http:
 
     print("With ask.cedar")
     Path("policy.cedar").write_text(policy + (HERE / "ask.cedar").read_text())
-    serve(server, [("pilot", ASK, "reply"), ("observer", CHOOSE, "retry"), ("observer", ASK, "ungranted")])
+    serve(server, [
+        ("pilot", ASK, "reply"), ("pilot", LIST, "yes", ROWS),
+        ("observer", CHOOSE, "retry"), ("observer", ASK, "ungranted"),
+    ])
 
     print("Different destination")
     with socket.create_server(("127.0.0.1", 0)) as other:
