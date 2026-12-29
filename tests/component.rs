@@ -2,7 +2,7 @@ use std::path::{Path, PathBuf};
 
 use dekopon_decide_provider::Decide;
 use dekopon_provider_sdk::CommandRunOutcome;
-use dekopon_provider_sdk::provider::{Code, Response, command};
+use dekopon_provider_sdk::provider::{Code, Header, Response, command};
 use dekopon_provider_sdk_testkit::{Harness, HarnessError, HttpScript, Native, Run, conformance};
 use serde_json::{Value, json};
 
@@ -125,7 +125,7 @@ fn built_luna_refuses_required_probabilities_before_http() -> Result<(), Box<dyn
     let value: Value = serde_json::from_slice(&output.stdout)?;
     assert_eq!(
         value,
-        json!({"refused":true,"backend":"openrouter-luna","model":"openai/gpt-6-luna-decisions"})
+        json!({"refused":true,"reason":"probability support for this model is unverified, so nothing was sent","backend":"openrouter-luna","model":"openai/gpt-6-luna-decisions"})
     );
     assert!(value.get("choice").is_none());
     Ok(())
@@ -136,14 +136,20 @@ fn built_missing_required_probabilities_refuse_without_choice()
 -> Result<(), Box<dyn std::error::Error>> {
     let component = component().expect(COMPONENT_REQUIRED);
     let model = "typesafe/jev-1.13";
-    let (run, _) = scripted(&component, answer(model, None)).expect("scripted origin");
+    let resolved = "typesafe/jev-1.13-20260917";
+    let (run, origin) = scripted(&component, answer(resolved, None)).expect("scripted origin");
     let output = run.call("decide.choose", input("openrouter-jev", model, true))?;
     assert_eq!(output.status, 0, "{}", output.stderr);
     assert_eq!(output.http_calls.len(), 1);
+    assert_one_request(
+        output.http_request.as_ref().expect("one request"),
+        &format!("{origin}/api/v1/decisions"),
+        model,
+    );
     let value: Value = serde_json::from_slice(&output.stdout)?;
     assert_eq!(
         value,
-        json!({"refused":true,"backend":"openrouter-jev","model":model})
+        json!({"refused":true,"reason":"the model answered without probabilities","backend":"openrouter-jev","model":resolved})
     );
     assert!(value.get("choice").is_none());
     Ok(())
@@ -187,14 +193,19 @@ fn built_null_probabilities_keep_the_choice_unless_a_distribution_is_required()
         json!({"choice":"summary","backend":"openrouter-jev","model":model})
     );
 
-    let (run, _) = scripted(&component, body).expect("scripted origin");
+    let (run, origin) = scripted(&component, body).expect("scripted origin");
     let output = run.call("decide.choose", input("openrouter-jev", model, true))?;
     assert_eq!(output.status, 0, "{}", output.stderr);
     assert_eq!(output.http_calls.len(), 1);
+    assert_one_request(
+        output.http_request.as_ref().expect("one request"),
+        &format!("{origin}/api/v1/decisions"),
+        model,
+    );
     let value: Value = serde_json::from_slice(&output.stdout)?;
     assert_eq!(
         value,
-        json!({"refused":true,"backend":"openrouter-jev","model":model})
+        json!({"refused":true,"reason":"the model answered without probabilities","backend":"openrouter-jev","model":model})
     );
     assert!(value.get("choice").is_none());
     Ok(())
@@ -246,8 +257,7 @@ fn built_invalid_input_and_unsupported_model_never_use_http()
 }
 
 #[test]
-fn built_denied_egress_and_throttle_fail_without_a_choice() -> Result<(), Box<dyn std::error::Error>>
-{
+fn built_denied_egress_fails_before_http() {
     let component = component().expect(COMPONENT_REQUIRED);
     let model = "openai/gpt-6-luna-decisions";
     let denied = Harness::<Decide>::get(&component)
@@ -255,45 +265,137 @@ fn built_denied_egress_and_throttle_fail_without_a_choice() -> Result<(), Box<dy
     assert!(
         matches!(denied, Err(HarnessError::Invocation(ref failure)) if failure.http_calls.is_empty())
     );
-    let run = Harness::<Decide>::get(&component).http(HttpScript::new(
-        "localhost",
-        "POST",
-        response(429, json!({"error":"rate limited"})),
-    ));
-    let origin = run.origin().expect("scripted origin").to_owned();
-    let throttled = run
+}
+
+fn assert_endpoint_error(
+    component: &Path,
+    reply: Response,
+    exit: u8,
+    message: &str,
+) -> Result<(), HarnessError> {
+    let model = "typesafe/jev-1.13";
+    let request = input("openrouter-jev", model, false);
+    let script = HttpScript::new("localhost", "POST", reply);
+    let native = Native::<Decide>::new()
+        .settings(json!({"baseUrl":"https://localhost"}))
+        .http(script.clone());
+    let output = native.call("decide.choose", &request.to_string());
+    assert_eq!(output.status, exit, "{}", output.stderr);
+    assert_eq!(output.stderr, format!("{message}\n"));
+    assert!(output.stdout.is_empty());
+    let requests = native.requests();
+    assert_eq!(requests.len(), 1);
+    assert_one_request(&requests[0], "https://localhost/api/v1/decisions", model);
+
+    let run = Harness::<Decide>::get(component).http(script);
+    let origin = run
+        .origin()
+        .ok_or(HarnessError::Fixture("scripted origin"))?
+        .to_owned();
+    let built = run
         .settings(json!({"baseUrl":origin}))
-        .call("decide.choose", input("openrouter-luna", model, false))?;
-    assert_ne!(throttled.status, 0);
-    assert!(throttled.stdout.is_empty());
-    assert_eq!(throttled.http_calls.len(), 1);
+        .call("decide.choose", request)?;
+    assert_eq!(built.status, exit, "{}", built.stderr);
+    assert_eq!(built.stderr, output.stderr);
+    assert!(built.stdout.is_empty());
+    assert_eq!(built.http_calls.len(), 1);
+    assert_one_request(
+        built
+            .http_request
+            .as_ref()
+            .ok_or(HarnessError::Fixture("one request"))?,
+        &format!("{origin}/api/v1/decisions"),
+        model,
+    );
     Ok(())
 }
 
 #[test]
-fn built_endpoint_error_statuses_have_a_generic_diagnostic()
--> Result<(), Box<dyn std::error::Error>> {
+fn built_and_native_statuses_explain_when_to_retry_or_ask_the_operator() -> Result<(), HarnessError>
+{
     let component = component().expect(COMPONENT_REQUIRED);
-    let model = "typesafe/jev-1.13";
-    for status in [400, 422, 503] {
-        let run = Harness::<Decide>::get(&component).http(HttpScript::new(
-            "localhost",
-            "POST",
-            response(status, json!({"error":"sk-synthetic vendor body"})),
-        ));
-        let origin = run.origin().expect("scripted origin").to_owned();
-        let output = run
-            .settings(json!({"baseUrl":origin}))
-            .call("decide.choose", input("openrouter-jev", model, false))?;
-        assert_ne!(output.status, 0);
-        assert_eq!(
-            output.stderr,
-            "decision endpoint returned an error status\n"
+    let date = "Sun, 06 Nov 1994 08:49:37 GMT";
+    for (status, wait, exit, advice) in [
+        (400, None, 1, ""),
+        (401, None, 1, ". The key was refused: ask the operator"),
+        (402, None, 1, ". The credits are spent: ask the operator"),
+        (402, Some("30"), 75, ". Try again after 30 seconds"),
+        (403, None, 1, ""),
+        (408, None, 1, ". Trying again later may help"),
+        (429, None, 75, ". Try again later"),
+        (429, Some("30"), 75, ". Try again after 30 seconds"),
+        (502, Some("30"), 1, ". Trying again later may help"),
+        (503, None, 1, ". Trying again later may help"),
+        (
+            503,
+            Some(date),
+            75,
+            ". Try again after Sun, 06 Nov 1994 08:49:37 GMT",
+        ),
+    ] {
+        let expected = format!("OpenRouter answered {status}: reason{advice}");
+        let mut reply = response(
+            status,
+            json!({"error":{"message":"reason","metadata":{"flagged_input":"private input"}}}),
         );
-        assert!(output.stdout.is_empty());
-        assert_eq!(output.http_calls.len(), 1);
+        if let Some(wait) = wait {
+            reply
+                .headers
+                .push(Header::text("Retry-After", wait).expect("valid wait"));
+        }
+        assert_endpoint_error(&component, reply, exit, &expected)?;
     }
     Ok(())
+}
+
+#[test]
+fn built_and_native_errors_quote_only_a_bounded_single_line_message() -> Result<(), HarnessError> {
+    let component = component().expect(COMPONENT_REQUIRED);
+    for (reply, expected) in [
+        (
+            response(422, json!({"error":"private body"})),
+            "OpenRouter answered 422",
+        ),
+        (
+            response(403, json!({"error":{"message":{"text":"private body"}}})),
+            "OpenRouter answered 403",
+        ),
+        (
+            Response {
+                status: 502,
+                headers: vec![],
+                body: b"private body".to_vec(),
+            },
+            "OpenRouter answered 502. Trying again later may help",
+        ),
+        (
+            response(200, json!({"error":{"message":"private body"}})),
+            "invalid decision response",
+        ),
+    ] {
+        assert_endpoint_error(&component, reply, 1, expected)?;
+    }
+    let message = format!("a\nb\u{1b}c\u{2028}{}", "é".repeat(1000));
+    assert_endpoint_error(
+        &component,
+        response(403, json!({"error":{"message":message}})),
+        1,
+        &format!("OpenRouter answered 403: a b c {}…", "é".repeat(294)),
+    )?;
+    let mut reply = response(429, json!({}));
+    let wait = format!("Sun,\t{}", "x".repeat(1000));
+    reply
+        .headers
+        .push(Header::text("Retry-After", wait).expect("valid header"));
+    assert_endpoint_error(
+        &component,
+        reply,
+        75,
+        &format!(
+            "OpenRouter answered 429. Try again after Sun, {}…",
+            "x".repeat(295)
+        ),
+    )
 }
 
 #[test]
@@ -310,13 +412,13 @@ fn built_404_says_no_vendor_promised_not_to_keep_the_text() -> Result<(), Box<dy
         let run = Harness::<Decide>::get(&component).http(HttpScript::new(
             "localhost",
             "POST",
-            response(404, json!({"error":"sk-synthetic vendor body"})),
+            response(404, json!({"error":{"message":"ignored vendor message"}})),
         ));
         let origin = run.origin().expect("scripted origin").to_owned();
         let output = run
             .settings(json!({"baseUrl":origin}))
             .call(capability, input)?;
-        assert_ne!(output.status, 0);
+        assert_eq!(output.status, 1);
         assert_eq!(
             output.stderr,
             "OpenRouter answered 404: it offered no vendor that promises not to keep the text; if this repeats, ask the operator to check the model and baseUrl\n"
@@ -613,6 +715,20 @@ fn built_ask_reports_conflicts_once_each_before_http() -> Result<(), HarnessErro
             "--answer: use 1 to 128 ASCII letters, digits, '-', '_' or '.' per value"
         ),
     )
+}
+
+#[test]
+fn native_help_explains_temporary_failures_and_timeouts() {
+    let expected = "Exit 75: busy or rate limited; stderr gives the wait when the service named one. Exit 124: time ran out.";
+    for subcommand in ["ask", "choose"] {
+        let CommandRunOutcome::Rendered { stdout, status, .. } =
+            command::<Decide>(&[subcommand.into(), "--help".into()], false)
+        else {
+            panic!("help must render");
+        };
+        assert_eq!(status, 0);
+        assert!(stdout.lines().any(|line| line == expected), "{stdout}");
+    }
 }
 
 #[test]
