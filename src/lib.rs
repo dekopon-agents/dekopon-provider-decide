@@ -565,6 +565,7 @@ fn choose(
         &input.backend,
         resolved,
         input.require_probabilities,
+        TOLERANCE,
     )
 }
 
@@ -609,6 +610,7 @@ fn choice(
     backend: &str,
     resolved: &str,
     require_probabilities: bool,
+    tolerance: f64,
 ) -> Result<Decision, DecideError> {
     if answer.get("type").and_then(Value::as_str) != Some("choice") {
         return Err(DecideError::InvalidResponse);
@@ -638,7 +640,7 @@ fn choice(
                         .ok_or(DecideError::InvalidResponse)
                 })
                 .collect::<Result<_, _>>()?;
-            if (values.values().sum::<f64>() - 1.0).abs() > TOLERANCE {
+            if (values.values().sum::<f64>() - 1.0).abs() > tolerance {
                 return Err(DecideError::InvalidResponse);
             }
             Some(values)

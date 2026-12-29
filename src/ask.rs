@@ -137,7 +137,10 @@ impl Prompt<'_> {
                     model: model.to_owned(),
                 })
             }
-            Answers::Choice(criteria) => choice(answer, criteria, ASK_BACKEND, model, false),
+            Answers::Choice(criteria) => {
+                let tolerance = TOLERANCE.max(0.005 * criteria.len() as f64) + 1e-9;
+                choice(answer, criteria, ASK_BACKEND, model, false, tolerance)
+            }
             Answers::YesNo => Err(DecideError::InvalidResponse),
         }
     }

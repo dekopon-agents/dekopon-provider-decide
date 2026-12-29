@@ -46,6 +46,20 @@ fn scripted(component: &Path, body: Value) -> Option<(Run<Decide>, String)> {
 }
 
 fn assert_one_request(request: &dekopon_provider_sdk::provider::Request, uri: &str, model: &str) {
+    assert_choose_request(
+        request,
+        uri,
+        model,
+        json!({"original":"original","summary":"summary"}),
+    );
+}
+
+fn assert_choose_request(
+    request: &dekopon_provider_sdk::provider::Request,
+    uri: &str,
+    model: &str,
+    criteria: Value,
+) {
     assert_eq!(request.method, "POST");
     assert_eq!(request.uri, uri);
     assert!(
@@ -57,10 +71,10 @@ fn assert_one_request(request: &dekopon_provider_sdk::provider::Request, uri: &s
     let expected = concat!(
         "{\"model\":\"MODEL\",",
         "\"provider\":{\"data_collection\":\"deny\",\"zdr\":true},",
-        "\"questions\":{\"decision\":{\"criteria\":{\"original\":\"original\",\"summary\":\"summary\"},",
+        "\"questions\":{\"decision\":{\"criteria\":CRITERIA,",
         "\"instructions\":\"Choose the best matching label for the supplied evidence.\",\"type\":\"choice\"}},",
         "\"state\":{\"records\":[{\"ageMs\":17,\"bytes\":512,\"exitStatus\":1,\"outcome\":\"failure\",\"pinned\":false,\"tool\":\"bash\"}]}}"
-    ).replace("MODEL", model);
+    ).replace("MODEL", model).replace("CRITERIA", &criteria.to_string());
     assert_eq!(request.body, expected.as_bytes());
 }
 
@@ -1047,6 +1061,69 @@ fn built_meanings_and_middle_refusal_keep_every_row() -> Result<(), HarnessError
             json!({"backend":"openrouter","model":model,"row":"third","choice":"wait"}),
         ]
     );
+    Ok(())
+}
+
+#[test]
+fn built_ask_allows_two_decimal_rounding_per_label() -> Result<(), HarnessError> {
+    let component = component().expect(COMPONENT_REQUIRED);
+    for (probabilities, status) in [
+        (json!({"a":0.33,"b":0.33,"c":0.33}), 0),
+        (json!({"a":0.34,"b":0.67}), 0),
+        (json!({"a":0.33,"b":0.33,"c":0.325}), 0),
+        (json!({"a":0.32,"b":0.32,"c":0.32}), 1),
+    ] {
+        let mut argv = ASK.to_vec();
+        let mut criteria = json!({});
+        for label in probabilities.as_object().unwrap().keys() {
+            argv.extend(["--answer", label]);
+            criteria[label] = json!(label);
+        }
+        let reply = response(
+            200,
+            json!({"model":DEFAULT, "answers":{
+                "r1":{"type":"choice","choice":"a","probabilities":probabilities}
+            }}),
+        );
+        let output = built_list(
+            &component,
+            &argv,
+            &["one"],
+            reply,
+            list_body(DEFAULT, &["one"], Some(criteria)),
+        )?;
+        assert_eq!(output.status, status, "{}", output.stderr);
+        if status == 0 {
+            let line: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(line["choice"], "a");
+            assert_eq!(line["probabilities"], probabilities);
+        } else {
+            assert!(output.stdout.is_empty());
+            assert!(output.stderr.starts_with("invalid decision response"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn built_choose_keeps_its_original_tolerance() -> Result<(), HarnessError> {
+    let component = component().expect(COMPONENT_REQUIRED);
+    let mut request = input("openrouter-jev", DEFAULT, false);
+    request["labels"] = json!(["original", "summary", "other"]);
+    let probabilities = json!({"original":0.33,"summary":0.33,"other":0.33});
+    let (run, origin) =
+        scripted(&component, answer(DEFAULT, Some(probabilities))).expect("scripted origin");
+    let output = run.call("decide.choose", request)?;
+    assert_eq!(output.http_calls.len(), 1);
+    assert_choose_request(
+        output.http_request.as_ref().expect("one request"),
+        &format!("{origin}/api/v1/decisions"),
+        DEFAULT,
+        json!({"original":"original","summary":"summary","other":"other"}),
+    );
+    assert_eq!(output.status, 1);
+    assert!(output.stdout.is_empty());
+    assert_eq!(output.stderr, "invalid decision response\n");
     Ok(())
 }
 
