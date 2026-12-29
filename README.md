@@ -1,6 +1,58 @@
 # Dekopon decide provider
 
-One Wasm component, two advisory capabilities with separate permissions: `decide.ask` for a script's own question and `decide.choose` for recorded tool facts.
+Start with `decide.choose` for recorded tool facts. Grant `decide.ask` separately to send free text. Both commands return advice.
+
+## Try it offline
+
+With `decide-provider.wasm` in the checkout root and `dekopon-brokerd` on PATH, run `python3 examples/offline/run.py` there. Expect `ok`, then `pilot decide choose retry (1 POST)` and `pilot decide ask ungranted (0 POST)`. The [exercise](examples/offline/run.py) needs Unix, Python 3.11+ and OpenSSL 3+. It uses a private temporary directory, a placeholder key and synthetic HTTPS replies on loopback. It spends no credits and leaves no running broker or grants.
+
+To build the tested pair from scratch, use rustup, Bash, jq and wasm-tools 1.264.0. Fetching tools and build dependencies can require network access. Skip the clone if the sibling checkout already exists.
+
+```sh
+git clone --depth 1 https://github.com/dekopon-agents/provider-workflows ../provider-workflows
+rustup show
+../provider-workflows/build.sh
+rustup toolchain install 1.100.1 --profile minimal
+cargo +1.100.1 install --locked --debug --root "$PWD/target/local" \
+  --target-dir "$PWD/target/broker" --version 0.183.0 dekopon-brokerd
+export PATH="$PWD/target/local/bin:$PATH"
+python3 examples/offline/run.py
+```
+
+The exercise checks **decide 0.3.0** with **dekopon-brokerd 0.183.0**. It copies the component and configuration, substitutes the local UID and absolute key path, and runs `dekopon-brokerd check --materialized broker.yaml` in that directory. The warnings about the ungranted `decide.ask` and having only picks are expected. This check reads local material without calling OpenRouter.
+
+Before starting the broker, the exercise points the base URL, HTTP scope and key binding at the same local TLS server and trusts its temporary certificate. It sends this first command through the broker as `pilot` on agent `scout` (the `decide` command runs inside Dekopon).
+
+```sh
+decide choose '{"backend":"openrouter-jev","model":"typesafe/jev-1.13","evidence":[{"tool":"bash","outcome":"failure","ageMs":17,"bytes":512,"pinned":false}],"labels":["retry","stop"],"requireProbabilities":false}'
+```
+
+The fixture returns `{"choice":"retry","backend":"openrouter-jev","model":"typesafe/jev-1.13"}`. The exercise checks the request and reply and prints these results.
+
+```text
+Choose only
+pilot decide choose retry (1 POST)
+pilot decide ask ungranted (0 POST)
+With ask.cedar
+pilot decide ask reply (1 POST)
+observer decide choose retry (1 POST)
+observer decide ask ungranted (0 POST)
+Different destination
+pilot decide choose denied (0 POST)
+```
+
+## Set up choose only
+
+The exercise does these steps in disposable copies with `offline-placeholder`. No real key is needed.
+
+1. Put [broker.yaml](examples/offline/broker.yaml), [secrets.yaml](examples/offline/secrets.yaml) and the component together. Copy [choose.cedar](examples/offline/choose.cedar) alone to `policy.cedar`. The gateway attests the fictional callers `pilot` and `observer`. Both can prompt `scout`, run `decide.choose` and use this secret for that command. Any process under the mapped UID can act as the gateway. Outside the exercise, keep that UID separate from the broker UID.
+2. Provision the map's `secureFile` privately. In a writable staging mount at `/run/decide` (0700, broker-owned), the operator can run `dekopon-brokerd --config broker.yaml secret set drn:secret:example/decisions` as the broker UID and enter the key at the hidden prompt. Mount the resulting regular file (0600) read-only at `/run/decide/key` in the broker alone. Keep the value out of the gateway, agent workspace, Wasm, configuration and command arguments.
+3. Select the secret by name under `agents.scout.credentials.decide.pick`. Neither command names a key, so the broker selects the single pick that Cedar's `secret.use` permits for the caller and capability. Zero or several eligible picks cause refusal. All callers sharing a key draw on the same OpenRouter account's credits and key limits. Separate Cedar permissions do not split billing.
+4. Configure limits for both commands. Each invocation allows one HTTPS POST to `https://openrouter.ai/api/v1/decisions` within 15 seconds, 65,536 request bytes and 16,384 response bytes. The broker checks the destination before injecting the bearer header. The last exercise changes only the base URL's port and checks that the second listener receives no connection.
+
+## Opt in to free text
+
+The HTTP limits and bearer binding cover both commands. Only Cedar grants access. Both commands are labelled read-only, so name each action explicitly. The exercise appends [ask.cedar](examples/offline/ask.cedar) to the temporary policy to allow **only pilot via scout** to run `decide.ask` and use the key for it. The entire question, answer labels and supplied text leave the installation on a real request, including any chat content placed in them. Review [what happens to the text](#what-happens-to-the-text) before opting in.
 
 ## `decide ask`
 
@@ -9,7 +61,7 @@ decide ask --question "What does this message need?" \
   --answer reply --answer escalate --answer ignore --text "$message"
 ```
 
-The question and the text are free text, each nonblank and at most 16 KiB. OpenRouter receives both, so grant `decide.ask` only where that is acceptable; [What happens to the text](#what-happens-to-the-text) says what it is asked to do with them. Answers follow the label rule below. `--model` is `jev` (default, and the one for private text) or `luna`. The command proposes `{backend, model, question, answers, text}` using the two pairs below, so policy can read the model. A URL or credential in the question or text is only words: neither can set the destination or authentication. Probabilities are printed when returned and never required.
+OpenRouter receives the question and text, each nonblank and at most 16 KiB. Answers follow the label rule below. `--model` is `jev` (default) or `luna`. The command proposes `{backend, model, question, answers, text}` using the two pairs below, so policy can read the model. A URL or credential in the question or text is only words. Neither can set the destination or authentication. Probabilities are printed when returned and never required.
 
 ## `decide choose`
 

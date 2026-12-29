@@ -1,0 +1,38 @@
+apiVersion: dekopon.dev/brokerd/v1alpha1
+socketPath: broker.sock
+providers: [decide-provider.wasm]
+policiesPath: policy.cedar
+secretMapPath: secrets.yaml
+identities:
+  - uid: 10001
+    principal: gateway
+    attestor:
+      namespaces: ["drn:fauxlack:user:demo:*"]
+principals:
+  pilot:
+    subjects: ["drn:fauxlack:user:demo:upilot"]
+    groups: [reviewers]
+  observer:
+    subjects: ["drn:fauxlack:user:demo:uobserver"]
+    groups: [reviewers]
+agents:
+  scout:
+    credentials:
+      decide:
+        pick: ["drn:secret:example/decisions"]
+providerSettings:
+  decide:
+    baseUrl: https://openrouter.ai
+capabilities:
+  decide:
+    constraints:
+      timeoutMs: 15000
+      http:
+        allowedHosts: [openrouter.ai]
+        allowedMethods: [POST]
+        maxRequests: 1
+        maxRequestBytes: 65536
+        maxResponseBytes: 16384
+    capabilities:
+      decide.choose: {}
+      decide.ask: {}
