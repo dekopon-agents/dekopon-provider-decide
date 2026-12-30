@@ -24,9 +24,10 @@ python3 examples/offline/run.py
 
 ## Use your own
 
-1. **Copy** `broker.yaml`, `secrets.yaml` and `choose.cedar` (as `policy.cedar`) beside the plugin. Put in
-   your gateway's user ID, your chat's namespace, your people and your agent. Make the broker user the
-   owner of the files and set mode 0600 on `secrets.yaml`.
+1. **Copy** `broker.yaml`, `secrets.yaml` and `choose.cedar` (as `policy.cedar`) beside the plugin.
+   Use a broker-owned directory (0710) whose group includes the gateway user so it can reach the socket.
+   Make the broker user the owner of the files and set mode 0600 on all three. Put in your gateway's
+   user ID, your chat's namespace, your people and your agent.
 2. **Store an OpenRouter key.** Create `/run/decide` with mode 0700, owned by the broker user. As that
    user, run this and type the key when it asks.
 
@@ -37,11 +38,17 @@ python3 examples/offline/run.py
    Mount `/run/decide/key` (0600) read-only in the broker alone. The broker adds the key to each request,
    so the agent never sees it.
 
-3. **To allow free text too,** add `ask.cedar` to the policy, after you read the next section.
-4. **[Install](https://dekopon-agents.github.io/providers/ship/#install)
-   `ghcr.io/dekopon-agents/provider-decide` by its digest,** with
-   `providerSet: {lockPath: providers.lock.yaml, storePath: store}` in place of `providers:`. Then run
-   `dekopon-brokerd check broker.yaml`.
+3. **To allow free text too,** read the next section, then append `ask.cedar` to `policy.cedar`.
+   Replace `pilot` and `scout` in both permits with your principal and agent.
+4. **[Pin by digest](https://dekopon-agents.github.io/providers/ship/#install)** in `providers.yaml`
+   using `ghcr.io/dekopon-agents/provider-decide`. In `broker.yaml`, replace the `providers:` line with
+   `providerSet: {lockPath: providers.lock.yaml, storePath: store}`. As the broker user, check the
+   config and fill the lock and store before starting the broker.
+
+   ```sh
+   dekopon-brokerd check broker.yaml --provider-set providers.yaml --store checkstore
+   dekopon-brokerd provider sync --provider-set providers.yaml --lock-file providers.lock.yaml --store store
+   ```
 
 Start with the example in `decide choose --help`. The `decide:*` group includes `ask`. To send text
 with this key, `ask` also needs its own `secret.use` permit.
