@@ -22,6 +22,7 @@ const MAX_RECORDS: usize = 256;
 const MAX_LABELS: usize = 32;
 const MAX_LABEL_BYTES: usize = 128;
 const ASK_BACKEND: &str = "openrouter";
+const ASK_DEFAULT: &str = "typesafe/jev-1.16";
 const MAX_REQUESTS: usize = 32;
 const EXACT_MODEL: &str = "use an exact --model name such as typesafe/jev-1.13";
 const NEED_INPUT: &str = "pipe rows to decide ask or give --text";
@@ -42,8 +43,10 @@ const ASK_HELP: &str = r#"Judge each line of a list, yes or no by default. Each 
 
 The first jq prints numbers for confident answers either way. The second prints rows to review.
 Each JSON line has choice or refused, backend, model, the original row and probabilities when
-available. Each row is judged from its own words. Use jq or grep to count, match exactly or
-compare rows. Up to 32 OpenRouter requests carry up to 32 rows and 16,384 bytes each.
+available. Each row is judged from its own words.
+Include the full text of each row. With shorter excerpts, confident answers are wrong more often.
+Use jq or grep to count, match exactly or compare rows. Up to 32 OpenRouter requests carry
+up to 32 rows and 16,384 bytes each.
 
 Use --text to ignore a pipe and get one answer without a row field.
   decide ask --question "What does this need?" --answer reply --answer wait="Can wait" --text "$message"
@@ -93,7 +96,7 @@ struct AskArgs {
     #[arg(long, allow_hyphen_values = true)]
     text: Option<String>,
     /// Exact decision model. See the list, policy and retention notes below
-    #[arg(long, default_value = JEV)]
+    #[arg(long, default_value = ASK_DEFAULT)]
     model: String,
 }
 
