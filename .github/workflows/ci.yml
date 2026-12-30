@@ -13,6 +13,29 @@ jobs:
   ci:
     uses: dekopon-agents/provider-workflows/.github/workflows/ci.yml@main
 
+  offline:
+    needs: ci
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: decide-provider.wasm
+      - name: Install dekopon-brokerd 0.225.0
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          dist=dekopon-0.225.0-x86_64-unknown-linux-gnu
+          curl -fsSL --proto '=https' -O "https://github.com/dekopon-agents/dekopon/releases/download/v0.225.0/$dist.tar.gz"
+          echo "2c7f2e003f322b7266daf6cb7bbb7e554a2f4d8c929cc418646eb1cc20a0d051  $dist.tar.gz" | sha256sum --check --strict
+          tar -xzf "$dist.tar.gz" "$dist/dekopon-brokerd"
+          echo "$RUNNER_TEMP/$dist" >> "$GITHUB_PATH"
+      - name: Run broker cases and model probes on loopback
+        run: python3 -u examples/offline/run.py
+
   measure:
     needs: ci
     uses: dekopon-agents/provider-workflows/.github/workflows/size-measure.yml@main

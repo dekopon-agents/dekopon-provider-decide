@@ -4,52 +4,57 @@ Start with `decide.choose` for recorded tool facts. Grant `decide.ask` separatel
 
 ## Try it offline
 
-With `decide-provider.wasm` in the checkout root and `dekopon-brokerd` on PATH, run `python3 examples/offline/run.py` there. Expect `ok`, then `pilot decide choose retry (1 POST)` and `pilot decide ask ungranted (0 POST)`. The [exercise](examples/offline/run.py) needs Unix, Python 3.11+ and OpenSSL 3+. It uses a private temporary directory, a placeholder key and synthetic HTTPS replies on loopback. It spends no credits and leaves no running broker or grants.
+Run `python3 examples/offline/run.py` with `decide-provider.wasm` in the checkout root and `dekopon-brokerd` 0.225.0 on PATH. The [exercise](examples/offline/run.py) needs Unix, Python 3.11+ and OpenSSL 3+. It uses a private temporary directory, a placeholder key and synthetic HTTPS replies on loopback. It spends no credits and leaves no running broker or grants.
 
-To build the tested pair from scratch, use rustup, Bash, jq and wasm-tools 1.264.0. Fetching tools and build dependencies can require network access. Skip the clone if the sibling checkout already exists.
+To build the component, use rustup, Bash, jq and wasm-tools 1.264.0. Skip the clone if the sibling checkout already exists. Download the broker from [release 0.225.0](https://github.com/dekopon-agents/dekopon/releases/tag/v0.225.0). For Apple silicon use `aarch64-apple-darwin` in place of `x86_64-unknown-linux-gnu`. For Arm Linux use `aarch64-unknown-linux-gnu`.
 
 ```sh
 git clone --depth 1 https://github.com/dekopon-agents/provider-workflows ../provider-workflows
 rustup show
 ../provider-workflows/build.sh
-rustup toolchain install 1.100.1 --profile minimal
-cargo +1.100.1 install --locked --debug --root "$PWD/target/local" \
-  --target-dir "$PWD/target/broker" --version 0.183.0 dekopon-brokerd
-export PATH="$PWD/target/local/bin:$PATH"
-python3 examples/offline/run.py
+dist=dekopon-0.225.0-x86_64-unknown-linux-gnu
+url=https://github.com/dekopon-agents/dekopon/releases/download/v0.225.0
+(
+  set -e
+  cd target
+  curl -fsSLO "$url/$dist.tar.gz"
+  curl -fsSLO "$url/$dist.tar.gz.sha256"
+  shasum -a 256 -c "$dist.tar.gz.sha256"
+  tar -xzf "$dist.tar.gz" "$dist/dekopon-brokerd"
+) && PATH="$PWD/target/$dist:$PATH" python3 examples/offline/run.py
 ```
 
-The exercise checks the built component with **dekopon-brokerd 0.183.0**. It copies the component and configuration, substitutes the local UID and absolute key path, and runs `dekopon-brokerd check --materialized broker.yaml` in that directory. The warnings about the ungranted `decide.ask` and having only picks are expected. This check reads local material without calling OpenRouter.
+The `offline` CI job runs this exercise on pull requests, merge groups and pushes to `main` using the component from `ci`. Expect `ok` from `dekopon-brokerd check --materialized broker.yaml` and warnings about the ungranted `decide.ask` and having only picks. Each case prints its POST count. For example, 200 rows take seven requests. One reply deliberately takes 46 seconds to check that the provider keeps 32 answers and stops before the next request.
 
-Before starting the broker, the exercise points the base URL, HTTP scope and key binding at the same local TLS server and trusts its temporary certificate. It sends this first command through the broker as `pilot` on agent `scout` (the `decide` command runs inside Dekopon).
+The first command runs as `pilot` on agent `scout` inside Dekopon.
 
 ```sh
 decide choose '{"backend":"openrouter-jev","model":"typesafe/jev-1.13","evidence":[{"tool":"bash","outcome":"failure","ageMs":17,"bytes":512,"pinned":false}],"labels":["retry","stop"],"requireProbabilities":false}'
 ```
 
-The fixture returns `{"choice":"retry","backend":"openrouter-jev","model":"typesafe/jev-1.13"}`. The exercise checks the request and reply and prints these results.
+The fixture returns `{"choice":"retry","backend":"openrouter-jev","model":"typesafe/jev-1.13"}`. The list cases add a Cedar rule allowing only `typesafe/jev-1.13` for `ask`. The exercise ends with the same 18 calls as the live check, using its own six-model policy and the loopback server.
 
-```text
-Choose only
-pilot decide choose retry (1 POST)
-pilot decide ask ungranted (0 POST)
-With ask.cedar
-pilot decide ask reply (1 POST)
-pilot decide ask yes (2 POST)
-observer decide choose retry (1 POST)
-observer decide ask ungranted (0 POST)
-Different destination
-pilot decide choose denied (0 POST)
+## Check the models live
+
+**This spends money** (estimated under one US cent for all 18 calls). With owner approval, put the same broker on PATH and pass the path to a private key file (0600) owned by the user running the broker. Only the broker reads the key. The check sends only made-up build rows and questions to OpenRouter. OpenAI's vendor may keep them to look for abuse.
+
+```sh
+export PATH="$PWD/target/$dist:$PATH"
+python3 examples/offline/run.py --live --key-file FILE
 ```
+
+Each of the six models in [run.py](examples/offline/run.py) gets three calls. The first asks yes or no on three rows, the second offers three labels with meanings on three rows, and the last asks yes or no on 32 rows. Each call prints `ok` or a diagnostic. The check runs all 18 and exits 1 if any call fails or any row is declined. It checks request acceptance and answer format without grading answers.
+
+To reuse the runner, import `run.py` and use `with broker(component, models, key_file, endpoint) as sock:`. Supply an HTTPS origin or a function taking the request path and raw body bytes and returning (status, body bytes, header dictionary). Give a loopback fixture only a synthetic key file. `run(sock, argv, stdin=None)` takes the words after `decide` and optional input bytes. It returns the exit code, stdout bytes and stderr text. Omit stdin for no pipe or pass `b""` for an empty pipe.
 
 ## Set up choose only
 
-The exercise does these steps in disposable copies with `offline-placeholder`. No real key is needed.
+The exercise does these steps in disposable copies with a placeholder key. No real key is needed.
 
 1. Put [broker.yaml](examples/offline/broker.yaml), [secrets.yaml](examples/offline/secrets.yaml) and the component together. Copy [choose.cedar](examples/offline/choose.cedar) alone to `policy.cedar`. The gateway attests the fictional callers `pilot` and `observer`. Both can prompt `scout`, run `decide.choose` and use this secret for that command. Any process under the mapped UID can act as the gateway. Outside the exercise, keep that UID separate from the broker UID.
 2. Provision the map's `secureFile` privately. In a writable staging mount at `/run/decide` (0700, broker-owned), the operator can run `dekopon-brokerd --config broker.yaml secret set drn:secret:example/decisions` as the broker UID and enter the key at the hidden prompt. Mount the resulting regular file (0600) read-only at `/run/decide/key` in the broker alone. Keep the value out of the gateway, agent workspace, Wasm, configuration and command arguments.
 3. Select the secret by name under `agents.scout.credentials.decide.pick`. Neither command names a key, so the broker selects the single pick that Cedar's `secret.use` permits for the caller and capability. Zero or several eligible picks cause refusal. All callers sharing a key draw on the same OpenRouter account's credits and key limits. Separate Cedar permissions do not split billing.
-4. Allow HTTPS POSTs to `https://openrouter.ai/api/v1/decisions`. The broker checks the destination before injecting the bearer header. The last exercise changes only the base URL's port and checks that the second listener receives no connection.
+4. Allow HTTPS POSTs to `https://openrouter.ai/api/v1/decisions`. The broker checks the destination before injecting the bearer header. The destination check changes only the base URL's port and checks that the second listener receives no connection.
 
 The example sizes the shared limits for a list. A `choose` invocation still makes at most one request.
 
@@ -122,6 +127,6 @@ A 404 from OpenRouter is reported as no vendor offering that promise. OpenRouter
 
 Both commands POST to `/api/v1/decisions`. For `choose` the state is evidence, and for `ask --text` it is the text. Both use a single question keyed `decision`. A choice question maps each label to its meaning in `criteria`. Yes or no uses `noul`, the probability of yes. At 0.5 or higher the choice is yes. The probability of no is its complement rounded to six decimal places.
 
-A success has `{choice, probabilities?, backend, model}`. A refusal has `{refused:true, reason, backend, model}` and no choice. A piped answer also has `row`. The output model is the resolved name after HTTP success. Choice probabilities, when supplied, must cover exactly the offered labels, be finite and in [0,1], and total 1 within **0.01**. Missing or null probabilities are omitted.
+A success has `{choice, probabilities?, backend, model}`. A refusal has `{refused:true, reason, backend, model}` and no choice. A piped answer also has `row`. The output model is the resolved name after HTTP success. Choice probabilities, when supplied, must cover exactly the offered labels, be finite and in [0,1], and sum to 1 within the command’s tolerance. `choose` allows a difference of **0.01**. For `ask` the tolerance is **max(0.01, 0.005 × number of labels) + 1e-9** to allow two-decimal rounding and floating-point error. Missing or null probabilities are omitted.
 
 Only `choose` can require probabilities. Jev's [Decisions reference](https://openrouter.ai/docs/api/api-reference/decisions/submit-a-decisions-request) shows optional choice probabilities. A missing required distribution for Jev produces a refusal after HTTP. Luna's probability support is unverified, so requiring probabilities with Luna produces a refusal before HTTP. Offline tests do not establish live vendor behavior. All decisions are advisory. Cedar evaluates permissions separately.
