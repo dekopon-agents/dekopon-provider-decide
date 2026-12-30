@@ -683,6 +683,7 @@ fn one_line(text: &str) -> Option<String> {
 
 fn status_error(response: &Response) -> DecideError {
     let status = response.status;
+    // Never error.metadata: it can hold the text that was sent.
     let reason = match serde_json::from_slice::<Value>(&response.body) {
         Ok(body) => body
             .pointer("/error/message")

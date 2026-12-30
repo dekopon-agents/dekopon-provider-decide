@@ -1,6 +1,7 @@
 use super::*;
 use std::io::{BufReader, Read};
 
+// Cedar reads a body only up to 16 KiB, and the operator's rule about models needs to read it.
 const MAX_BODY_BYTES: usize = 16_384;
 const MAX_ROWS: usize = 32;
 const ASK_NANOS: u64 = 45_000_000_000;
