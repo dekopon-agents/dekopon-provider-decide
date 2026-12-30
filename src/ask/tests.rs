@@ -49,20 +49,19 @@ fn native_busy_second_request_leaves_32_lines_and_no_retry() {
         assert_eq!(body["model"], JEV);
         let count = if calls == 1 { 32 } else { 8 };
         assert_eq!(body["questions"].as_object().unwrap().len(), count);
-        assert_eq!(body["state"]["rows"].as_object().unwrap().len(), count);
+        assert_eq!(
+            body["state"],
+            "Each question carries its own row. Judge each row alone."
+        );
         assert_eq!(
             body["provider"],
             json!({"zdr":true,"data_collection":"deny"})
         );
         for n in 1..=count {
-            let key = format!("r{n}");
+            let row = (calls - 1) * 32 + n;
             assert_eq!(
-                body["state"]["rows"][&key],
-                format!("row {}", (calls - 1) * 32 + n)
-            );
-            assert_eq!(
-                body["questions"][&key],
-                json!({"type":"noul","instructions":format!("Ready?\nAnswer for row {key} only.")})
+                body["questions"][format!("r{n}")],
+                json!({"type":"noul","instructions":format!("Ready?\nThe row: row {row}")})
             );
         }
         Ok(if calls == 1 {
@@ -251,8 +250,11 @@ fn native_packing_matches_serialized_bytes_and_stops_on_oversize() {
         let first = prompt.body(&batches[0]);
         assert_eq!(first.len(), 16_384);
         assert_eq!(
-            serde_json::from_slice::<Value>(&first).unwrap()["state"]["rows"],
-            json!({"r1":row,"r2":"x"})
+            serde_json::from_slice::<Value>(&first).unwrap()["questions"],
+            json!({
+                "r1":{"type":"noul","instructions":format!("Ready?\nThe row: {row}")},
+                "r2":{"type":"noul","instructions":"Ready?\nThe row: x"}
+            })
         );
         assert_eq!(batches[1].items().next().unwrap().1, Some("y"));
     }
@@ -284,13 +286,13 @@ fn native_request_count_includes_discarded_batches_and_repeats_prompt_cost() {
         error,
         DecideError::TooManyRequests {
             rows: 1000,
-            requests: 38,
-            first: 864
+            requests: 36,
+            first: 896
         }
     );
     assert_eq!(
         error.to_string(),
-        "1,000 rows need 38 requests and one command may send 32. Send rows 1 to 864 first, then the rest"
+        "1,000 rows need 36 requests and one command may send 32. Send rows 1 to 896 first, then the rest"
     );
 }
 

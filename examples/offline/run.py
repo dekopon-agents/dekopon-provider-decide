@@ -22,8 +22,10 @@ HERE = Path(__file__).resolve().parent
 COMPONENT = HERE.parents[1] / "decide-provider.wasm"
 KEY = "offline-placeholder"
 MODEL = "typesafe/jev-1.13"
-MODELS = (MODEL, "typesafe/jev-1.16", "openai/gpt-6-luna-decisions",
-          "google/gemini-decision-2", "nace-ai/drex-max-v2", "liquid/d1.3-ultra")
+ASK_MODEL = "typesafe/jev-1.16"
+JEV_MODELS = (MODEL, ASK_MODEL)
+LUNA = "openai/gpt-6-luna-decisions"
+MODELS = (*JEV_MODELS, LUNA, "google/gemini-decision-2", "liquid/d1.3-ultra")
 FACT = dict(tool="bash", outcome="failure", ageMs=17, bytes=512, pinned=False)
 QUESTION = "What does this need?"
 TEXT = "Is the build green?"
@@ -180,7 +182,6 @@ def run(sock, argv, stdin=None, caller="pilot"):
         if stdin is not None:
             descriptors.insert(0, source.fileno())
         sent = socket.send_fds(control, [frame], descriptors)
-        source.close()
         writer.close()
         control.sendall(frame[sent:])
         # The broker can block writing stdout before it sends its control reply.
@@ -189,6 +190,8 @@ def run(sock, argv, stdin=None, caller="pilot"):
             reading = pool.submit(stdout.read)
             size, = struct.unpack(">I", stream.read(4))
             response = json.loads(stream.read(size))["response"]
+            # macOS can drop unread input on early close, but a rejected pipe must unblock the feeder.
+            source.close()
             output = reading.result()
             if sending:
                 sending.result()
@@ -241,14 +244,14 @@ def pipe(rows):
     return ("\n".join(rows) + "\n").encode()
 
 
-def check_rows(calls, rows, model=MODEL, question=QUESTION, criteria=None, batch_size=32):
+def check_rows(calls, rows, model=ASK_MODEL, question=QUESTION, criteria=None, batch_size=32):
     batches = (rows[i:i + batch_size] for i in range(0, len(rows), batch_size))
     for body, batch in zip(calls, batches, strict=True):
-        state = {f"r{i}": row for i, row in enumerate(batch, 1)}
         kind = {"type": "choice", "criteria": criteria} if criteria else {"type": "noul"}
-        questions = {key: dict(kind, instructions=f"{question}\nAnswer for row {key} only.")
-                     for key in state}
-        assert body == {"model": model, "questions": questions, "state": {"rows": state},
+        questions = {f"r{i}": dict(kind, instructions=f"{question}\nThe row: {row}")
+                     for i, row in enumerate(batch, 1)}
+        assert body == {"model": model, "questions": questions,
+                        "state": "Each question carries its own row. Judge each row alone.",
                         "provider": {"data_collection": "deny", "zdr": True}}
 
 
@@ -267,12 +270,12 @@ def probes(sock, fixture=None):
                 lines = [json.loads(line) for line in out.splitlines()]
                 ok = status == 0 and len(lines) == len(batch) and all(
                     isinstance(line, dict) and "choice" in line and not line.get("refused") for line in lines)
-            except (OSError, ValueError, struct.error) as exc:
+            except (OSError, RuntimeError, ValueError, struct.error) as exc:
                 ok, err = False, str(exc)
             failed |= not ok
             label = "choice" if criteria else "yes/no"
             result = "ok" if ok else " ".join(err.splitlines()) or "missing or declined answer"
-            if fixture:
+            if fixture and (ok or fixture.calls):
                 assert len(fixture.calls) == 1, (model, label, err, len(fixture.calls))
                 check_rows(fixture.calls, batch, model, question, criteria)
                 fixture.calls.clear()
@@ -304,7 +307,7 @@ def exercise(key_file):
                 if row.startswith("{"):
                     assert line.endswith(b',"row":' + row.encode() + b'}')
                     row = json.loads(row)
-                expected = dict(backend="openrouter", model=MODEL, row=row)
+                expected = dict(backend="openrouter", model=ASK_MODEL, row=row)
                 if mode == "busy" and i == 17:
                     expected.update(refused=True, reason="the model declined this row")
                 else:
@@ -313,14 +316,15 @@ def exercise(key_file):
         else:
             choose = argv == CHOOSE
             backend = "openrouter-jev" if choose else "openrouter"
-            assert json.loads(out) == dict(choice=name, backend=backend, model=MODEL)
+            model = MODEL if choose else ASK_MODEL
+            assert json.loads(out) == dict(choice=name, backend=backend, model=model)
             question = {
                 "type": "choice",
                 "instructions": "Choose the best matching label for the supplied evidence." if choose else QUESTION,
                 "criteria": {"retry": "retry", "stop": "stop"} if choose else {"reply": "reply", "ignore": "ignore"},
             }
             assert calls == [{
-                "model": MODEL, "provider": {"data_collection": "deny", "zdr": True},
+                "model": model, "provider": {"data_collection": "deny", "zdr": True},
                 "questions": {"decision": question},
                 "state": {"records": [dict(FACT, exitStatus=None)]} if choose else TEXT,
             }]
@@ -331,7 +335,7 @@ def exercise(key_file):
         check("ungranted", ASK, 0, status=127, error="decide.ask isn't granted")
 
     print("With ask.cedar")
-    with start([MODEL]) as sock:
+    with start(JEV_MODELS) as sock:
         check("reply", ASK, 1)
         check("yes", LIST, 2, ROWS[:40])
         check("retry", CHOOSE, 1, caller="observer")
@@ -339,7 +343,7 @@ def exercise(key_file):
         check("200 rows", LIST, 7, ROWS)
         check("JSON objects", LIST, 1, ['{ "p":0.12345, "e":1e-7 }', '{"a":[null]}',
                                         '{"n":123456789012345678901234567890}'])
-        # Together the first two rows would take 17,000 encoded bytes.
+        # Together the first two rows exceed the limit after JSON escaping.
         large = ['"' * 4176, '\\' * 4176 + "x"] + ["é" * 5000] * 30
         check("escaped rows and large output", LIST, 32, large, batch_size=1)
         check("decline then 429", LIST, 2, ROWS[:64], 75,
@@ -347,7 +351,7 @@ def exercise(key_file):
         check("too long", LIST, 0, ROWS[:32] + ["é" * 8192], 2, "row 33 is too long")
         check("empty", LIST, 0, ROWS[:32] + [""], 2, "row 33 is empty")
         check("too many requests", LIST, 0, ["x" * 800] * 1000, 2, "1,000 rows need 56 requests")
-        check("unlisted model", LIST + ["--model", MODELS[1]], 0, ROWS[:1], 1, "decision egress denied")
+        check("unlisted model", LIST + ["--model", LUNA], 0, ROWS[:1], 1, "decision egress denied")
         check("46-second reply", LIST, 1, ROWS[:64], 124,
               "decision request timed out. 32 of 64 rows are printed: start again at row 33", mode="slow")
 
@@ -363,7 +367,7 @@ def exercise(key_file):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    parser.add_argument("--live", action="store_true", help="spend OpenRouter credits on 18 synthetic calls")
+    parser.add_argument("--live", action="store_true", help="spend OpenRouter credits on 15 synthetic calls")
     parser.add_argument("--key-file", type=Path, help="private key file for the broker (required with --live)")
     args = parser.parse_args()
     if args.live:

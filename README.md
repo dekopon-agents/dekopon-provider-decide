@@ -15,11 +15,10 @@ rustup show
 dist=dekopon-0.225.0-x86_64-unknown-linux-gnu
 url=https://github.com/dekopon-agents/dekopon/releases/download/v0.225.0
 (
-  set -e
-  cd target
-  curl -fsSLO "$url/$dist.tar.gz"
-  curl -fsSLO "$url/$dist.tar.gz.sha256"
-  shasum -a 256 -c "$dist.tar.gz.sha256"
+  cd target &&
+  curl -fsSLO "$url/$dist.tar.gz" &&
+  curl -fsSLO "$url/$dist.tar.gz.sha256" &&
+  shasum -a 256 -c "$dist.tar.gz.sha256" &&
   tar -xzf "$dist.tar.gz" "$dist/dekopon-brokerd"
 ) && PATH="$PWD/target/$dist:$PATH" python3 examples/offline/run.py
 ```
@@ -32,18 +31,18 @@ The first command runs as `pilot` on agent `scout` inside Dekopon.
 decide choose '{"backend":"openrouter-jev","model":"typesafe/jev-1.13","evidence":[{"tool":"bash","outcome":"failure","ageMs":17,"bytes":512,"pinned":false}],"labels":["retry","stop"],"requireProbabilities":false}'
 ```
 
-The fixture returns `{"choice":"retry","backend":"openrouter-jev","model":"typesafe/jev-1.13"}`. The list cases add a Cedar rule allowing only `typesafe/jev-1.13` for `ask`. The exercise ends with the same 18 calls as the live check, using its own six-model policy and the loopback server.
+The fixture returns `{"choice":"retry","backend":"openrouter-jev","model":"typesafe/jev-1.13"}`. The list cases add a Cedar rule allowing only `typesafe/jev-1.13` and `typesafe/jev-1.16` for `ask`. The exercise ends with the same 15 calls as the live check, using its own five-model policy and the loopback server.
 
 ## Check the models live
 
-**This spends money** (estimated under one US cent for all 18 calls). With owner approval, put the same broker on PATH and pass the path to a private key file (0600) owned by the user running the broker. Only the broker reads the key. The check sends only made-up build rows and questions to OpenRouter. OpenAI's vendor may keep them to look for abuse.
+**This spends money** (estimated under one US cent for all 15 calls). With owner approval, put the same broker on PATH and pass the path to a private key file (0600) owned by the user running the broker. Only the broker reads the key. The check sends only made-up build rows and questions to OpenRouter. OpenAI's vendor may keep them to look for abuse.
 
 ```sh
 export PATH="$PWD/target/$dist:$PATH"
 python3 examples/offline/run.py --live --key-file FILE
 ```
 
-Each of the six models in [run.py](examples/offline/run.py) gets three calls. The first asks yes or no on three rows, the second offers three labels with meanings on three rows, and the last asks yes or no on 32 rows. Each call prints `ok` or a diagnostic. The check runs all 18 and exits 1 if any call fails or any row is declined. It checks request acceptance and answer format without grading answers.
+Each of the five models in [run.py](examples/offline/run.py) gets three calls. The first asks yes or no on three rows, the second offers three labels with meanings on three rows, and the last asks yes or no on 32 rows. Each call prints `ok` or a diagnostic. The check runs all 15 and exits 1 if any call fails or any row is declined. It checks request acceptance and answer format without grading answers.
 
 To reuse the runner, import `run.py` and use `with broker(component, models, key_file, endpoint) as sock:`. Supply an HTTPS origin or a function taking the request path and raw body bytes and returning (status, body bytes, header dictionary). Give a loopback fixture only a synthetic key file. `run(sock, argv, stdin=None)` takes the words after `decide` and optional input bytes. It returns the exit code, stdout bytes and stderr text. Omit stdin for no pipe or pass `b""` for an empty pipe.
 
@@ -81,13 +80,13 @@ jq -c 'select((.probabilities[.choice]? // 0) < 0.9) | .row' < judged
 exit "${status:-0}"
 ```
 
-The first filter prints numbers for confident answers either way. The second keeps the rows to review, including refusals. Each answer concerns one row's own words. Use `jq` or `grep` for counting, exact matching and comparing rows.
+The first filter prints numbers for confident answers either way. The second keeps the rows to review, including refusals. Include the full text of each row. With shorter excerpts, confident answers are wrong more often. Use `jq` or `grep` for counting, exact matching and comparing rows.
 
 ```json
-{"choice":"yes","probabilities":{"no":0.03,"yes":0.97},"backend":"openrouter","model":"typesafe/jev-1.13-20260917","row":{"number":1412,"title":"Answers keep their tables"}}
+{"choice":"yes","probabilities":{"no":0.03,"yes":0.97},"backend":"openrouter","model":"typesafe/jev-1.16","row":{"number":1412,"title":"Answers keep their tables"}}
 ```
 
-Pipe one nonblank UTF-8 line per row. Output follows input order. A JSON object comes back byte for byte in `row`. Anything else comes back as a JSON string. To judge one text, use `--text`. It ignores any pipe and omits `row`.
+Pipe one nonblank UTF-8 line per row. Output follows input order. A JSON object that `serde_json` can read as a value comes back byte for byte in `row`. Everything else comes back as a string, including objects with a lone surrogate escape or a number like `1e400`. This lets `jq` read the rest of the list. To judge one text, use `--text`. It ignores any pipe and omits `row`.
 
 ```sh
 decide ask --question "What does this need?" --text "$message" \
@@ -96,9 +95,9 @@ decide ask --question "What does this need?" --text "$message" \
 
 Give no answers for yes or no, or give 2–32 distinct labels following the rule for `choose`. The first `=` separates a label from its meaning. A plain label is its own meaning.
 
-Use the exact `--model` name from [OpenRouter's decision models](https://openrouter.ai/api/v1/models?output_modalities=decisions). The default is `typesafe/jev-1.13`. Short names and moving `~` aliases are refused. The operator's policy decides which models are allowed. The proposal contains `{backend, model, question, answers, text}` with backend `openrouter` and null text for a pipe. The resolved name must match the request, optionally with a release date such as `-20260917`. A requested `:free` suffix may be absent from the reply.
+Use the exact `--model` name from [OpenRouter's decision models](https://openrouter.ai/api/v1/models?output_modalities=decisions). Lists and `--text` default to `typesafe/jev-1.16`. Use `--model typesafe/jev-1.13` to request the earlier model. Short names and moving `~` aliases are refused. The operator's policy decides which models are allowed. The proposal contains `{backend, model, question, answers, text}` with backend `openrouter` and null text for a pipe. The resolved name must match the request, optionally with a release date such as `-20260917`. A requested `:free` suffix may be absent from the reply.
 
-All rows are checked before the first POST. Each request packs as many whole rows as fit in 16,384 encoded bytes, up to 32. The question and criteria repeat for each row. Keys restart at `r1` in each batch. Each `state.rows` value is text, even for JSON input, so numbers and nulls inside a row cannot make the body unreadable to policy. Each question ends with its own instruction such as `Answer for row r1 only.` Rows in the same request are visible to the model together.
+All rows are checked before the first POST. Each request packs as many whole rows as fit in 16,384 encoded bytes, up to 32. Keys restart at `r1` in each batch. The state says `Each question carries its own row. Judge each row alone.` Each question repeats the criteria, if any, and ends with a new line containing `The row: ` followed by the row as text, even for JSON input. Rows in the same request are visible to the model together.
 
 | Exit | Result |
 | --- | --- |
@@ -116,10 +115,10 @@ Input is `{backend, model, evidence, labels, requireProbabilities}`. The two all
 
 ## What happens to the text
 
-Every request, from either command for every model, carries `"provider": {"zdr": true, "data_collection": "deny"}`: OpenRouter is asked to use only a vendor that promises not to keep what it is sent. For example, OpenRouter's [list of zero-retention endpoints](https://openrouter.ai/api/v1/endpoints/zdr) showed these differences on 2026-12-24.
+Every request, from either command for every model, carries `"provider": {"zdr": true, "data_collection": "deny"}`: OpenRouter is asked to use only a vendor that promises not to keep what it is sent. OpenRouter's [list of zero-retention endpoints](https://openrouter.ai/api/v1/endpoints/zdr) distinguishes safety retention by endpoint.
 
-- `typesafe/jev-1.13` has an endpoint there without safety retention, and with both fields set its text goes only to an endpoint like that. Use it for private text.
-- `openai/gpt-6-luna-decisions` has one endpoint with safety retention. OpenAI's vendor may keep any text, flagged or not, to look for abuse. The two fields do not prevent that unless the OpenRouter account is set to "ZDR only", which refuses that model instead.
+- Use `typesafe/jev-1.16` or `typesafe/jev-1.13` for private text. The list showed one endpoint for Jev 1.16 on 2026-12-29, without safety retention. Jev 1.13 also had an endpoint without safety retention on 2026-12-24.
+- On 2026-12-24, `openai/gpt-6-luna-decisions` listed one endpoint with safety retention. OpenAI's vendor may keep any text, flagged or not, to look for abuse. The two fields do not prevent that unless the OpenRouter account is set to "ZDR only", which refuses that model instead.
 
 A 404 from OpenRouter is reported as no vendor offering that promise. OpenRouter [may itself keep content it flags as abuse material](https://openrouter.ai/docs/guides/features/zdr), even on zero-retention traffic.
 

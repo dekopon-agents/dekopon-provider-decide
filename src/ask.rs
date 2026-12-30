@@ -40,13 +40,9 @@ impl Batch {
 impl Prompt<'_> {
     fn body(&self, batch: &Batch) -> Vec<u8> {
         let mut questions = json!({});
-        let mut rows = json!({});
         for (key, row) in batch.items() {
             let instructions = match row {
-                Some(row) => {
-                    rows[&key] = json!(row);
-                    format!("{}\nAnswer for row {key} only.", self.question)
-                }
+                Some(row) => format!("{}\nThe row: {row}", self.question),
                 None => self.question.to_owned(),
             };
             questions[key] = match &self.answers {
@@ -58,13 +54,13 @@ impl Prompt<'_> {
         }
         let state = match batch {
             Batch::Text(text) => json!(text),
-            Batch::Rows(_) => json!({"rows":rows}),
+            Batch::Rows(_) => json!("Each question carries its own row. Judge each row alone."),
         };
         body(self.model, questions, state)
     }
 
     fn batches(&self, reader: impl Read) -> Result<Vec<Batch>, DecideError> {
-        // Empty rows measure the whole envelope, including keys in the instructions.
+        // Empty rows measure everything except the escaped row text.
         let mut capacities = Vec::new();
         for count in 1..=MAX_ROWS {
             let size = self.body(&Batch::Rows(vec![String::new(); count])).len();
@@ -223,10 +219,8 @@ fn print_line(
     if let Some(row) = row {
         line.pop();
         line.extend_from_slice(b",\"row\":");
-        // Parsing into Value would change number spellings and round large integers.
-        if row.trim_start().starts_with('{')
-            && serde_json::from_str::<serde::de::IgnoredAny>(row).is_ok()
-        {
+        // Validate escapes, then copy the original bytes so large integers keep every digit.
+        if row.trim_start().starts_with('{') && serde_json::from_str::<Value>(row).is_ok() {
             line.extend_from_slice(row.as_bytes());
         } else {
             serde_json::to_writer(&mut line, row).map_err(|_| DecideError::InvalidResponse)?;
